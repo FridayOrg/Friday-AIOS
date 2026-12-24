@@ -118,5 +118,23 @@
     "created_date": "2026-08-24",
     "archived": true,
     "next_activity_source_id": null
+  },
+  {
+    "lead_id": "LEAD-021",
+    "created_date": "2026-11-28",
+    "archived": false,
+    "next_activity_source_id": "ACT-021"
+  },
+  {
+    "lead_id": "LEAD-022",
+    "created_date": "2026-12-05",
+    "archived": false,
+    "next_activity_source_id": "ACT-022"
+  },
+  {
+    "lead_id": "LEAD-023",
+    "created_date": "2026-12-14",
+    "archived": false,
+    "next_activity_source_id": null
   }
 ]

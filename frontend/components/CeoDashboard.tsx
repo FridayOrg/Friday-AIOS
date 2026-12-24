@@ -373,8 +373,9 @@ export default function CeoDashboard({ data }: { data: DashboardData }) {
                   const absChange = current - previous;
                   if (absChange === 0) {
                     return (
-                      <p className="text-[15px] font-semibold mt-1.5" style={{ color: C.muted }}>
-                        No change
+                      <p className="inline-flex items-center justify-center gap-1 text-[15px] font-semibold mt-1.5" style={{ color: C.muted }}>
+                        <span aria-hidden className="leading-none">→</span>
+                        0%
                       </p>
                     );
                   }
@@ -425,8 +426,9 @@ export default function CeoDashboard({ data }: { data: DashboardData }) {
                   const absChange = current - previous;
                   if (absChange === 0) {
                     return (
-                      <p className="text-[15px] font-semibold mt-1.5" style={{ color: C.muted }}>
-                        No change
+                      <p className="inline-flex items-center justify-center gap-1 text-[15px] font-semibold mt-1.5" style={{ color: C.muted }}>
+                        <span aria-hidden className="leading-none">→</span>
+                        0%
                       </p>
                     );
                   }
@@ -475,7 +477,10 @@ export default function CeoDashboard({ data }: { data: DashboardData }) {
               crm?.configured && crm.win_rate?.pct_change_vs_previous_period != null
                 ? {
                     text: `${crm.win_rate.pct_change_vs_previous_period}%`,
-                    positive: crm.win_rate.pct_change_vs_previous_period >= 0,
+                    positive:
+                      crm.win_rate.pct_change_vs_previous_period === 0
+                        ? "neutral"
+                        : crm.win_rate.pct_change_vs_previous_period > 0,
                   }
                 : undefined
             }
@@ -509,7 +514,10 @@ export default function CeoDashboard({ data }: { data: DashboardData }) {
               crm?.configured && crm.revenue_rolling?.pct_change_vs_previous_period != null
                 ? {
                     text: `${crm.revenue_rolling.pct_change_vs_previous_period}%`,
-                    positive: crm.revenue_rolling.pct_change_vs_previous_period >= 0,
+                    positive:
+                      crm.revenue_rolling.pct_change_vs_previous_period === 0
+                        ? "neutral"
+                        : crm.revenue_rolling.pct_change_vs_previous_period > 0,
                   }
                 : undefined
             }
@@ -616,7 +624,7 @@ function BriefTile({
   label: string;
   accent: string;
   value: string;
-  badge?: { text: string; positive: boolean };
+  badge?: { text: string; positive: boolean | "neutral" };
   customComparison?: React.ReactNode;
   progressLabel?: string;
   progressPct?: number;
@@ -636,9 +644,11 @@ function BriefTile({
       {badge && (
         <p
           className="inline-flex items-center justify-center gap-1 text-[15px] font-semibold mt-1.5"
-          style={{ color: badge.positive ? ACCENT_UP : ACCENT_DOWN }}
+          style={{ color: badge.positive === "neutral" ? C.muted : badge.positive ? ACCENT_UP : ACCENT_DOWN }}
         >
-          <span aria-hidden className="leading-none">{badge.positive ? "↑" : "↓"}</span>
+          <span aria-hidden className="leading-none">
+            {badge.positive === "neutral" ? "→" : badge.positive ? "↑" : "↓"}
+          </span>
           {badge.text}
         </p>
       )}

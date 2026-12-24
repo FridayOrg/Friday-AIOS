@@ -61,8 +61,8 @@ export async function GET() {
         { status: 502 }
       );
     }
-    const data: { actions: BackendAction[] } = await res.json();
-    return NextResponse.json({ actions: data.actions.map(toCamelCase) });
+    const data: { actions: BackendAction[]; warning: string | null } = await res.json();
+    return NextResponse.json({ actions: data.actions.map(toCamelCase), warning: data.warning ?? null });
   } catch {
     return NextResponse.json(
       {

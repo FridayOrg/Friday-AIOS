@@ -516,11 +516,13 @@ def _goals_section() -> str:
 
 
 def _live_actions() -> list[dict]:
-    """Today's actions, computed from opportunities.json + events.json by the
-    playbook rules against the real current date (same source as the My
-    Priorities card)."""
+    """Today's actions, computed from live HubSpot deals + opportunities.json
+    + events.json by the playbook rules against the real current date (same
+    source as the My Priorities card). generate_actions() returns
+    {"actions": [...], "warning": ...} — only the list is relevant to the
+    agent's prompt, the warning is a dashboard-only UI concern."""
     try:
-        return actions_mapper.generate_actions()
+        return actions_mapper.generate_actions()["actions"]
     except Exception as e:  # noqa: BLE001 - must not break the whole prompt
         logger.warning("Could not compute actions for the agent prompt: %s", e)
         return []

@@ -20,10 +20,11 @@ hidden.
 """
 
 import concurrent.futures
+import json
 import logging
 from datetime import date, timedelta
 
-from . import calendar_client, db, gmail_client, hubspot_client, meeting_store
+from . import calendar_client, db, gmail_client, hubspot_client, llm_client, meeting_store
 from .config import now
 
 logger = logging.getLogger(__name__)
@@ -39,6 +40,9 @@ _RULE_META = {
     "R-004": ("CRM activity / note", "Today"),
     "R-005": ("CRM deal", "Today"),
     "R-006": ("Internal data quality", "Today"),
+    # R-AI — no fixed rule matched; see _ai_full_judgment. Not a human-authored
+    # rule like the others, so its source/time_horizon are deliberately generic.
+    "R-AI": ("AI judgment", "Today"),
 }
 
 
@@ -228,22 +232,26 @@ def _crm_signal(opp: dict) -> str:
     return base
 
 
-def _find_hubspot_deal(account: str) -> tuple[dict, dict] | None:
+def _find_hubspot_deal(account: str) -> tuple[dict | None, dict, bool]:
     """The live HubSpot deal whose company name (deal.org_name) matches
     `account`, plus a {stage_id: stage_name} lookup — shared by
     _hubspot_crm_signal (evidence text) and build_live_opportunity (the
-    opportunity record itself). Returns None on no match or any failure."""
+    opportunity record itself). Returns (match, stage_names, fetch_failed):
+    match is None either when nothing matched or when the fetch itself
+    failed — fetch_failed distinguishes the two, so callers (specifically
+    _hubspot_crm_signal) can tell a reader "could not reach HubSpot" instead
+    of silently treating an outage the same as a genuine no-match."""
     account = (account or "").strip().lower()
     if not account:
-        return None
+        return None, {}, False
     try:
         deals = hubspot_client.get_deals()
         stage_names = {s["id"]: s["name"] for s in hubspot_client.get_stages()}
     except Exception as e:
         logger.warning("Could not read HubSpot: %s", e)
-        return None
+        return None, {}, True
     match = next((d for d in deals if account in (d.get("org_name") or "").lower()), None)
-    return (match, stage_names) if match else None
+    return match, stage_names, False
 
 
 def _hubspot_crm_signal(opp: dict) -> str | None:
@@ -254,12 +262,15 @@ def _hubspot_crm_signal(opp: dict) -> str | None:
     system of record rather than the demo CRM snapshot). Matched by company
     name (HubSpot's deal.org_name) against the opportunity's `account` field —
     returns None (caller falls back to _crm_signal) if no matching deal is
-    found or HubSpot is unreachable, so a live-data gap never breaks the
-    Why? panel."""
-    found = _find_hubspot_deal(opp.get("account"))
-    if not found:
+    found, so a live-data gap never breaks the Why? panel. If HubSpot itself
+    was unreachable, says so explicitly instead of silently falling back, so
+    the "Why?" panel never looks like a confirmed "no data" when really
+    nothing could be checked."""
+    match, stage_names, fetch_failed = _find_hubspot_deal(opp.get("account"))
+    if fetch_failed:
+        return "Could not reach HubSpot just now, so this deal's live CRM details could not be checked."
+    if not match:
         return None
-    match, stage_names = found
 
     value = match.get("value")
     value_str = f"£{value:,.0f}" if isinstance(value, (int, float)) else "an unknown value"
@@ -288,10 +299,9 @@ def build_live_opportunity(opportunity_id: str, account: str, contact_person: st
     commitment_due to read for this opportunity. Returns None if no matching
     HubSpot deal exists or HubSpot is unreachable — caller decides how to
     handle a live opportunity that's gone missing from its source system."""
-    found = _find_hubspot_deal(account)
-    if not found:
+    match, stage_names, _fetch_failed = _find_hubspot_deal(account)
+    if not match:
         return None
-    match, stage_names = found
     return {
         "opportunity_id": opportunity_id,
         "source_system": "HubSpot",
@@ -316,6 +326,63 @@ def build_live_opportunity(opportunity_id: str, account: str, contact_person: st
         "email_source": "gmail",
         "live_commitments_from_calendar": True,
     }
+
+
+def build_all_live_opportunities() -> tuple[list[dict], str | None]:
+    """Every OPEN HubSpot deal, built into the same opportunity shape the rule
+    engine expects — automatic, not limited to a hand-picked list of company
+    names the way build_live_opportunity() (one named deal at a time) is used
+    in actions_mapper.py today. This is what makes a brand-new HubSpot deal
+    show up without anyone adding its name to a list first.
+
+    Returns (opportunities, error). error is:
+    - None on success.
+    - "config" if this app has no HubSpot access token configured at all —
+      an application-side setup problem, not HubSpot's fault.
+    - "hubspot" if HubSpot itself appears to be down or erroring. Detected
+      the same way hubspot_client._refresh_snapshot already documents: a
+      configured account returning zero pipeline stages means the API call
+      failed, since every real HubSpot account has at least one pipeline —
+      get_deals()/get_stages() swallow HTTP errors into an empty list rather
+      than raising (see hubspot_client.py's module docstring), so this is
+      the one reliable signal available that something went wrong, not that
+      the account is genuinely empty.
+
+    Callers should show a different message for each error, since "config"
+    means Friday isn't fully set up (a problem to contact support about) and
+    "hubspot" means the connection is fine but HubSpot itself is temporarily
+    unreachable (a problem that should clear up on its own)."""
+    if not hubspot_client.is_configured():
+        return [], "config"
+
+    stage_names = {s["id"]: s["name"] for s in hubspot_client.get_stages()}
+    if not stage_names:
+        return [], "hubspot"
+
+    opportunities = []
+    for d in hubspot_client.get_deals():
+        if d.get("status") != "open":
+            continue
+        opportunities.append({
+            "opportunity_id": f"HS-{d['id']}",
+            "source_system": "HubSpot",
+            "source_record_id": d["id"],
+            "deal": d.get("title") or d.get("org_name") or "Untitled deal",
+            "account": d.get("org_name"),
+            "contact_person": None,
+            "owner": d.get("owner_name"),
+            "revenueos_stage": stage_names.get(d.get("stage_id"), d.get("stage_id")),
+            "status": "Open",
+            "value": d.get("value"),
+            "currency": "GBP",
+            "expected_close": (d.get("expected_close_date") or "")[:10] or None,
+            "next_action": d.get("next_step"),
+            "next_action_due": None,
+            "crm_source": "hubspot",
+            "email_source": "gmail",
+            "live_commitments_from_calendar": True,
+        })
+    return opportunities, None
 
 
 def _matching_gmail_emails(opp: dict, limit: int = 5) -> list[dict]:
@@ -401,7 +468,7 @@ def _matching_calendar_events(opp: dict, calendar_events: list[dict]) -> list[di
     ]
 
 
-def _calendar_signal(opp: dict, calendar_events: list[dict], today: date) -> str:
+def _calendar_signal(opp: dict, calendar_events: list[dict], today: date, fetch_failed: bool = False) -> str:
     """Derived from the real Calendar feature, not mock-data/events.json: is
     there a customer meeting already on the books for this opportunity? Looks
     both directions — a same-day meeting is reported distinctly ("scheduled
@@ -410,7 +477,14 @@ def _calendar_signal(opp: dict, calendar_events: list[dict], today: date) -> str
     "technical review completed") rather than just saying nothing's booked,
     since a recently-completed meeting is still meaningful calendar evidence.
     calendar_events itself is already scoped to a past-2-weeks/future-2-weeks
-    window by build_actions() (fetch_meetings_window)."""
+    window by build_actions() (fetch_meetings_window).
+
+    `fetch_failed` (set by build_actions() when fetch_meetings_window() itself
+    raised) says so explicitly instead of reporting "no future meeting booked"
+    — that line means something very different depending on whether Calendar
+    was actually checked or simply couldn't be reached."""
+    if fetch_failed:
+        return "Could not check Google Calendar right now (connection issue) — meeting status unknown."
     matches = _matching_calendar_events(opp, calendar_events)
     upcoming = [e for e in matches if (d := _parse_date(e.get("date"))) and d >= today]
     if upcoming:
@@ -436,6 +510,9 @@ def _build_evidence(
     meeting_summaries: list[dict],
     calendar_events: list[dict],
     gmail_cache: dict[str, list[dict]] | None = None,
+    meeting_fetch_failed: bool = False,
+    calendar_fetch_failed: bool = False,
+    gmail_fetch_failed: bool = False,
 ) -> list[dict]:
     """The full per-source evidence list backing one opportunity's action, for
     the "Why?" panel — CRM, Meeting, Email and Calendar signals, each labeled
@@ -457,22 +534,28 @@ def _build_evidence(
         evidence.append({"source": "CRM", "signal": signal or _crm_signal(opp)})
 
     if "Meeting" not in excluded:
-        for m in _matching_meeting_summaries(opp, meeting_summaries):
-            text = m.get("summary_markdown") or m.get("title") or ""
-            if text:
-                evidence.append({"source": "Meeting", "signal": text})
+        if meeting_fetch_failed:
+            evidence.append({"source": "Meeting", "signal": "Could not check meeting summaries right now (connection issue)."})
+        else:
+            for m in _matching_meeting_summaries(opp, meeting_summaries):
+                text = m.get("summary_markdown") or m.get("title") or ""
+                if text:
+                    evidence.append({"source": "Meeting", "signal": text})
 
     if opp.get("email_source") == "gmail":
         if "Email" not in excluded:
-            account = (opp.get("account") or "").strip()
-            matches = gmail_cache[account] if gmail_cache is not None and account in gmail_cache else _matching_gmail_emails(opp)
-            # Most recent only — one Email line per source, same as every
-            # other evidence bucket, not a dump of every matching thread.
-            mail = matches[0] if matches else None
-            if mail:
-                text = mail.get("summary") or mail.get("snippet") or mail.get("subject") or ""
-                if text:
-                    evidence.append({"source": "Email", "signal": f"{text} (Live from Gmail: \"{mail.get('subject', '')}\")"})
+            if gmail_fetch_failed:
+                evidence.append({"source": "Email", "signal": "Could not check Gmail right now (connection issue)."})
+            else:
+                account = (opp.get("account") or "").strip()
+                matches = gmail_cache[account] if gmail_cache is not None and account in gmail_cache else _matching_gmail_emails(opp)
+                # Most recent only — one Email line per source, same as every
+                # other evidence bucket, not a dump of every matching thread.
+                mail = matches[0] if matches else None
+                if mail:
+                    text = mail.get("summary") or mail.get("snippet") or mail.get("subject") or ""
+                    if text:
+                        evidence.append({"source": "Email", "signal": f"{text} (Live from Gmail: \"{mail.get('subject', '')}\")"})
     else:
         for e in sorted(_opportunity_events(opp["opportunity_id"], events), key=lambda e: e.get("date", "")):
             bucket = _EVIDENCE_BUCKET.get(e.get("event_type"))
@@ -486,8 +569,129 @@ def _build_evidence(
                 evidence.append({"source": bucket, "signal": text})
 
     if "Calendar" not in excluded:
-        evidence.append({"source": "Calendar", "signal": _calendar_signal(opp, calendar_events, today)})
+        evidence.append({"source": "Calendar", "signal": _calendar_signal(opp, calendar_events, today, calendar_fetch_failed)})
     return evidence
+
+
+_WHY_NOW_SYSTEM_PROMPT = (
+    "You are Friday, an AI Chief of Staff writing short, plain-English recommendations "
+    "for a founder about a sales deal. Use only the facts given in the prompt — never "
+    "invent a name, date, or number that isn't present there.\n\n"
+    "If the evidence given conflicts (e.g. a buyer asked to wait, but a deadline has "
+    "already passed), say so plainly instead of silently picking a side.\n\n"
+    "The 'rule-based assessment' is based on one narrow CRM field (such as whether a "
+    "next-action field is empty) — it can miss things a human would notice. If any "
+    "evidence line (CRM/Meeting/Email/Calendar) suggests a fuller or different picture "
+    "than that narrow assessment implies, mention it and ask the owner to confirm — but "
+    "do not drop or soften the underlying recommendation just because of that evidence; "
+    "when unsure, it's safer to still flag the deal than to go quiet.\n\n"
+    "If the evidence given is sparse (e.g. only one or two signal lines, or a line says "
+    "a system couldn't be checked), say plainly that there isn't much information yet "
+    "and name what's missing (e.g. \"no meeting evidence found\" or \"could not check "
+    "Gmail\") rather than writing as if you have a complete picture.\n\n"
+    "No markdown, no preamble — reply with only the recommendation, as 1-2 sentences."
+)
+
+
+def _ai_why_now(template: str, opp: dict, evidence: list[dict]) -> str:
+    """Asks the LLM to turn this deal's own evidence into a recommendation sentence
+    specific to this deal, instead of showing `template` (the rule's generic wording)
+    verbatim. Falls back to `template` on any failure (LLM down, rate limited, etc.) so
+    a flaky AI call never breaks the dashboard — same safety-net pattern already used
+    for live HubSpot/Gmail/Calendar fetches elsewhere in this file. Deliberately not
+    given company-wide context (strategy/team docs) — this is a narrow "describe this
+    one deal's situation" task, not a broader advisory question, and only this deal's
+    own evidence is actually grounded here."""
+    value = opp.get("value")
+    value_str = f"£{value:,.0f}" if isinstance(value, (int, float)) else "an unknown value"
+    evidence_text = "\n".join(f"- {e['source']} signal: {e['signal']}" for e in evidence)
+    prompt = (
+        f"Deal: {opp.get('account') or 'this account'}, {value_str}, "
+        f"owner {opp.get('owner') or 'unassigned'}.\n"
+        f"Rule-based assessment of the situation: {template}\n\n"
+        f"Evidence on file:\n{evidence_text}\n\n"
+        "Write a 1-2 sentence recommendation for the deal owner, grounded only in the "
+        "evidence above."
+    )
+    try:
+        return llm_client.ask_friday(_WHY_NOW_SYSTEM_PROMPT, prompt).strip() or template
+    except Exception as e:
+        logger.warning("AI recommendation failed (%s) — using the rule-template wording instead.", e)
+        return template
+
+
+_FULL_JUDGMENT_SYSTEM_PROMPT = (
+    "You are Friday, acting as a careful, experienced Chief of Staff for a small "
+    "company's founder. You are only being consulted because none of the "
+    "company's existing rules recognized this deal's situation — there is no "
+    "pre-decided verdict to lean on here, so you must reason entirely from the "
+    "evidence given, and nothing else.\n\n"
+    "Be conservative. Only say this deal needs attention if the evidence genuinely "
+    "supports it (a clear stall, an unanswered commitment, a contradiction between "
+    "signals, something concretely overdue). If the evidence is thin or the deal "
+    "looks genuinely fine, say so — it is better to stay quiet than to raise a "
+    "false alarm.\n\n"
+    "Never invent a name, date, or number not present in the evidence.\n\n"
+    "Respond with ONLY valid JSON, no markdown fences, no commentary before or "
+    "after it, in exactly this shape:\n"
+    '{"needs_attention": true or false, "priority": "Low" | "Medium" | "High" | '
+    '"Critical", "due": "today" | "this_week", "action": "short imperative '
+    'headline, under 12 words", "recommendation": "1-2 sentences grounded only '
+    'in the evidence"}\n'
+    "If needs_attention is false, you may omit priority/due/action, but still "
+    "give a brief recommendation explaining why nothing is needed."
+)
+
+
+def _ai_full_judgment(opp: dict, evidence: list[dict], today: date) -> dict | None:
+    """For a deal that matched none of R-001..R-005 — the one case with no
+    rule-decided "then" to fall back on at all (today, that deal is simply
+    invisible on the dashboard). Unlike _ai_why_now (which only ever writes
+    wording for a situation the rules already decided), this asks the AI to
+    decide BOTH whether the deal needs attention and what to do about it, under
+    a strict, conservative persona (_FULL_JUDGMENT_SYSTEM_PROMPT).
+
+    Returns None — same as today's silent/invisible default — on a "no" verdict,
+    unparsable output, or any failure, so a shaky AI call can never invent a
+    false alarm. This is deliberately the least-trusted of the three paths
+    (single rule / combined rules / this one): callers should treat anything it
+    does produce as Friday's own judgment call, not a vetted rule."""
+    if not evidence:
+        return None
+    value = opp.get("value")
+    value_str = f"£{value:,.0f}" if isinstance(value, (int, float)) else "an unknown value"
+    evidence_text = "\n".join(f"- {e['source']} signal: {e['signal']}" for e in evidence)
+    prompt = (
+        f"Deal: {opp.get('account') or 'this account'}, {value_str}, "
+        f"owner {opp.get('owner') or 'unassigned'}, stage {opp.get('revenueos_stage') or 'unknown'}.\n\n"
+        f"Evidence on file:\n{evidence_text}\n\n"
+        "Does this deal need the founder's attention today? Respond in the JSON shape given."
+    )
+    try:
+        raw = llm_client.ask_friday(_FULL_JUDGMENT_SYSTEM_PROMPT, prompt).strip()
+        if raw.startswith("```"):
+            raw = raw.strip("`")
+            if raw.lower().startswith("json"):
+                raw = raw[4:]
+            raw = raw.strip()
+        data = json.loads(raw)
+    except Exception as e:
+        logger.warning("AI full-judgment call failed or returned unparsable output (%s) — staying silent.", e)
+        return None
+
+    if not isinstance(data, dict) or not data.get("needs_attention"):
+        return None
+
+    recommendation = (data.get("recommendation") or "").strip()
+    if not recommendation:
+        return None
+
+    priority = data.get("priority")
+    if priority not in _PRIORITY_ORDER:
+        priority = "Medium"
+    due = today.isoformat() if data.get("due") == "today" else _next_business_day(_next_business_day(today)).isoformat()
+    action = (data.get("action") or "Review this deal").strip()[:200]
+    return {"priority": priority, "due": due, "action": action, "recommendation": recommendation}
 
 
 def evaluate_opportunity(
@@ -497,6 +701,9 @@ def evaluate_opportunity(
     meeting_summaries: list[dict],
     calendar_events: list[dict],
     gmail_cache: dict[str, list[dict]] | None = None,
+    meeting_fetch_failed: bool = False,
+    calendar_fetch_failed: bool = False,
+    gmail_fetch_failed: bool = False,
 ) -> list[dict]:
     """Returns the Actions this one opportunity produces (0, 1, or 2 — at most one
     from R-001/002/003/004/005, plus independently R-006). Every action carries
@@ -505,7 +712,10 @@ def evaluate_opportunity(
     rather than coming from whichever single event happened to trigger the rule."""
     actions = []
     value = opp.get("value")
-    evidence = _build_evidence(opp, events, today, meeting_summaries, calendar_events, gmail_cache)
+    evidence = _build_evidence(
+        opp, events, today, meeting_summaries, calendar_events, gmail_cache,
+        meeting_fetch_failed, calendar_fetch_failed, gmail_fetch_failed,
+    )
     calendar_note = next((e["signal"] for e in evidence if e["source"] == "Calendar"), "")
     no_meeting_booked = "No future" in calendar_note
 
@@ -516,107 +726,97 @@ def evaluate_opportunity(
         next_action_overdue = bool(
             opp.get("next_action") and (d := _parse_date(opp.get("next_action_due"))) and d < today
         )
+        is_late_high_value = (
+            opp.get("revenueos_stage") in _LATE_STAGES
+            and isinstance(value, (int, float)) and value >= _HIGH_VALUE_THRESHOLD
+            and not has_next_action
+        )
+
+        # Each rule's condition is checked independently (not elif) so more than
+        # one can genuinely match the same deal at once — e.g. a close date that
+        # has passed (R-002) on a deal where the buyer also gave a future
+        # decision date (R-003) is a real disagreement worth surfacing, not
+        # something to silently resolve by picking whichever rule happens to be
+        # listed first. The one deliberate exception: R-001's "no next action at
+        # all" condition is a logical superset of R-005's (every R-005 match is
+        # also, technically, a no-next-action deal) — that overlap is just how
+        # R-001 is defined as R-005's generic fallback, not a genuine second
+        # situation, so R-001 explicitly excludes is_late_high_value to avoid
+        # reporting every R-005 deal as a "multiple rules matched" case.
+        candidates = []
 
         if future_event:
             # R-003 — buyer gave a decision date today or later; do not chase early.
             agreed_date = future_event["commitment_due"]
             is_today = _parse_date(agreed_date) == today
             follow_up = _next_business_day(_parse_date(agreed_date) or today).isoformat()
-            action_text = (
-                "Wait for today's scheduled decision; no need to contact the buyer first"
-                if is_today
-                else f"Do not contact buyer before agreed decision date ({agreed_date})"
-            )
-            why_now_text = (
-                f"Buyer confirmed a decision is expected today; "
-                f"no action needed until it happens. Follow up on {follow_up} if no decision is received."
-                if is_today
-                else (
-                    f"Buyer confirmed an agreed decision date of {agreed_date}; "
-                    f"no action needed today. Follow up on {follow_up} if no decision is received."
-                )
-            )
-            actions.append(
-                _action(
-                    "R-003",
-                    opp,
-                    today,
-                    priority="Low",
-                    action=action_text,
-                    # The follow-up check date, not the decision date itself —
-                    # "due" is when Friday/the owner next needs to actually DO
-                    # something (check back), not when the buyer's meeting
-                    # happens. Pairing "due today" with "Low priority" read as
-                    # contradictory when the decision date was today, since
-                    # there's genuinely nothing to act on until it's missed.
-                    due=follow_up,
-                    status="Scheduled",
-                    why_now=opp.get("suggestion_override") or why_now_text,
-                    evidence=evidence,
-                )
-            )
-        elif expected_close and expected_close < today:
-            # R-002 — expected close date has genuinely passed. Strictly <,
-            # not <=: a close date of exactly today still gets one more
-            # chance to fall through to a more specific rule first (R-005/
-            # R-001/R-004) — if there's a concrete next step on file (e.g.
-            # OakBridge's "confirm with Alex whether security answers have
-            # been sent"), that's more useful than this rule's generic
-            # "reassess whether this deal is real" framing. Only once the
-            # date has actually passed with nothing resolved does Requalify
-            # become the right call.
+            candidates.append({
+                "rule": "R-003",
+                "priority": "Low",
+                "action": (
+                    "Wait for today's scheduled decision; no need to contact the buyer first"
+                    if is_today
+                    else f"Do not contact buyer before agreed decision date ({agreed_date})"
+                ),
+                # The follow-up check date, not the decision date itself — "due"
+                # is when Friday/the owner next needs to actually DO something
+                # (check back), not when the buyer's meeting happens.
+                "due": follow_up,
+                "status": "Scheduled",
+                "why_template": (
+                    f"Buyer confirmed a decision is expected today; "
+                    f"no action needed until it happens. Follow up on {follow_up} if no decision is received."
+                    if is_today
+                    else (
+                        f"Buyer confirmed an agreed decision date of {agreed_date}; "
+                        f"no action needed today. Follow up on {follow_up} if no decision is received."
+                    )
+                ),
+            })
+
+        if expected_close and expected_close < today:
+            # R-002 — expected close date has genuinely passed.
             close_note = " No next customer meeting is booked either." if no_meeting_booked else ""
             close_phrase = "Expected close date has passed and there is no confirmed next step."
-            actions.append(
-                _action(
-                    "R-002",
-                    opp,
-                    today,
-                    priority="Critical",
-                    action="Requalify proposal and set a new dated next step",
-                    due=today.isoformat(),
-                    why_now=opp.get("suggestion_override") or f"{close_phrase}{close_note} Requalify this deal today, or set a new dated next step if it's still genuinely active.",
-                    notes="If inactive, move to nurture/lost rather than keep chasing.",
-                    evidence=evidence,
-                )
-            )
-        elif opp.get("revenueos_stage") in _LATE_STAGES and isinstance(value, (int, float)) and value >= _HIGH_VALUE_THRESHOLD and not has_next_action:
+            candidates.append({
+                "rule": "R-002",
+                "priority": "Critical",
+                "action": "Requalify proposal and set a new dated next step",
+                "due": today.isoformat(),
+                "why_template": f"{close_phrase}{close_note} Requalify this deal today, or set a new dated next step if it's still genuinely active.",
+                "notes": "If inactive, move to nurture/lost rather than keep chasing.",
+            })
+
+        if is_late_high_value:
             # R-005 — late-stage, high-value, no decision path.
-            actions.append(
-                _action(
-                    "R-005",
-                    opp,
-                    today,
-                    priority="High",
-                    action="Review deal strategy for a late-stage, high-value deal with no dated next step",
-                    due=_next_business_day(today).isoformat(),
-                    why_now=opp.get("suggestion_override") or "Late-stage, high-value proposal has no dated next action. Book a strategy review with the deal owner before this stalls at its most valuable stage.",
-                    evidence=evidence,
-                )
-            )
-        elif not has_next_action:
-            # R-001 — open deal, no next action at all.
-            actions.append(
-                _action(
-                    "R-001",
-                    opp,
-                    today,
-                    priority="High",
-                    action="Create a dated next action or requalify the deal",
-                    due=_next_business_day(today).isoformat(),
-                    why_now=opp.get("suggestion_override") or "Open deal has no next action on file. Set a dated next step now, or requalify the deal if it's gone cold.",
-                    evidence=evidence,
-                )
-            )
-        elif _has_pending_seller_commitment(opp["opportunity_id"], events) or opp.get("crm_source") == "hubspot" or next_action_overdue:
+            candidates.append({
+                "rule": "R-005",
+                "priority": "High",
+                "action": "Review deal strategy for a late-stage, high-value deal with no dated next step",
+                "due": _next_business_day(today).isoformat(),
+                "why_template": "Late-stage, high-value proposal has no dated next action. Book a strategy review with the deal owner before this stalls at its most valuable stage.",
+            })
+
+        if not has_next_action and not is_late_high_value:
+            # R-001 — open deal, no next action at all (R-005's generic fallback).
+            candidates.append({
+                "rule": "R-001",
+                "priority": "High",
+                "action": "Create a dated next action or requalify the deal",
+                "due": _next_business_day(today).isoformat(),
+                "why_template": "Open deal has no next action on file. Set a dated next step now, or requalify the deal if it's gone cold.",
+            })
+
+        if has_next_action and (_has_pending_seller_commitment(opp["opportunity_id"], events) or next_action_overdue):
             # R-004 — a meeting/note commitment still needs following up on.
-            # For live HubSpot-sourced deals there's no mock-data/events.json
-            # row to check creates_action against — but a populated next_action
-            # (HubSpot's own hs_next_step field) already means exactly that: a
-            # known next step exists and hasn't been marked done. Without this,
-            # a live deal with next_action set but no local "commitment event"
-            # would match neither R-001 (has a next action) nor this branch
-            # (no event to find), and silently produce zero actions.
+            # Deliberately NOT triggered just by `crm_source == "hubspot"`
+            # anymore (an earlier version did) — that meant ANY live HubSpot
+            # deal with a next step always landed here, even a perfectly
+            # healthy, on-time one, and got told it was "overdue" when it
+            # wasn't. A live deal with a genuine next step that's neither a
+            # logged pending commitment nor overdue now correctly matches no
+            # rule and falls to Phase 3 (_ai_full_judgment) instead, which
+            # can say "this looks fine" rather than raising a false alarm.
             #
             # next_action_overdue covers the same gap for MOCK deals: a deal
             # can have a next_action with a next_action_due in the past, but
@@ -627,33 +827,84 @@ def evaluate_opportunity(
             # 11-day-overdue commitment would silently produce zero actions
             # just because nobody logged a "material" event for it.
             meeting_note = " and propose a follow-up" if no_meeting_booked else ""
+            candidates.append({
+                "rule": "R-004",
+                "priority": "High",
+                "action": f"{opp['next_action']}{meeting_note}",
+                "due": _next_business_day(today).isoformat(),
+                "why_template": (
+                    f"A recent meeting or note created a commitment that still needs action, "
+                    f"and the promised follow-up is overdue with no next meeting booked. "
+                    f"{opp['next_action'][0].upper() + opp['next_action'][1:]} today and get a follow-up meeting on the calendar."
+                    if no_meeting_booked
+                    else (
+                        f"A recent meeting or note created a commitment that still needs action. "
+                        f"{opp['next_action'][0].upper() + opp['next_action'][1:]} as soon as possible."
+                    )
+                ),
+            })
+
+        if len(candidates) == 1:
+            c = candidates[0]
             actions.append(
                 _action(
-                    "R-004",
-                    opp,
-                    today,
-                    priority="High",
-                    action=f"{opp['next_action']}{meeting_note}",
-                    due=_next_business_day(today).isoformat(),
+                    c["rule"], opp, today,
+                    priority=c["priority"], action=c["action"], due=c["due"],
+                    status=c.get("status", "Open"),
                     # suggestion_override (opportunities.json, optional): a
                     # hand-written suggestion for this specific deal, used
-                    # verbatim instead of the generic template below — for
-                    # cases where the generic phrasing ("do {next_action}")
-                    # reads worse than a suggestion written for the exact
-                    # situation (e.g. naming who to confirm with first).
-                    why_now=opp.get("suggestion_override") or (
-                        f"A recent meeting or note created a commitment that still needs action, "
-                        f"and the promised follow-up is overdue with no next meeting booked. "
-                        f"{opp['next_action'][0].upper() + opp['next_action'][1:]} today and get a follow-up meeting on the calendar."
-                        if no_meeting_booked
-                        else (
-                            f"A recent meeting or note created a commitment that still needs action. "
-                            f"{opp['next_action'][0].upper() + opp['next_action'][1:]} as soon as possible."
-                        )
-                    ),
+                    # verbatim instead of the generic/AI-written wording —
+                    # for cases where a human-written line reads better than
+                    # any generated one (e.g. naming who to confirm with first).
+                    why_now=opp.get("suggestion_override") or _ai_why_now(c["why_template"], opp, evidence),
+                    notes=c.get("notes", ""),
                     evidence=evidence,
                 )
             )
+        elif len(candidates) > 1:
+            # More than one rule's condition is genuinely true at once — e.g. a
+            # close date that's passed (R-002) alongside a buyer-given future
+            # decision date (R-003). Rather than silently picking one rule and
+            # hiding the other, every matched rule's own "then" is handed to the
+            # AI together so it can write one recommendation that accounts for
+            # (or explicitly flags a disagreement between) all of them — the
+            # system prompt (_WHY_NOW_SYSTEM_PROMPT) already instructs it to
+            # call out conflicting evidence rather than pick a side silently.
+            _rank = {"Low": 0, "Medium": 1, "High": 2, "Critical": 3}
+            _tie_break = ["R-003", "R-002", "R-005", "R-001", "R-004"]
+            primary = max(candidates, key=lambda c: (_rank[c["priority"]], -_tie_break.index(c["rule"])))
+            due = min(c["due"] for c in candidates)
+            combined_template = "This deal matches more than one situation at once:\n" + "\n".join(
+                f"- ({c['rule']}) {c['why_template']}" for c in candidates
+            )
+            actions.append(
+                _action(
+                    primary["rule"], opp, today,
+                    priority=primary["priority"], action=primary["action"], due=due,
+                    status=primary.get("status", "Open"),
+                    why_now=opp.get("suggestion_override") or _ai_why_now(combined_template, opp, evidence),
+                    notes=primary.get("notes", ""),
+                    evidence=evidence,
+                    rules_matched=[c["rule"] for c in candidates],
+                )
+            )
+        else:
+            # No rule recognized this deal's situation at all — previously this
+            # meant the deal simply never appeared on the dashboard. Let the AI
+            # decide, under a strict and conservative persona (see
+            # _ai_full_judgment), whether it genuinely needs attention; stays
+            # silent (same as the old default) on a "no" verdict or any failure.
+            judgment = _ai_full_judgment(opp, evidence, today)
+            if judgment:
+                actions.append(
+                    _action(
+                        "R-AI", opp, today,
+                        priority=judgment["priority"], action=judgment["action"], due=judgment["due"],
+                        why_now=judgment["recommendation"],
+                        evidence=evidence,
+                        ai_judged=True,
+                    )
+                )
 
     missing_fields = _missing_core_fields(opp)
     if missing_fields:
@@ -677,29 +928,33 @@ def evaluate_opportunity(
 def build_actions(opportunities: list[dict], events: list[dict], today: date | None = None) -> list[dict]:
     today = today or now().date()
 
-    def _fetch_meeting_summaries() -> list[dict]:
+    # Each returns (data, fetch_failed) — fetch_failed lets evaluate_opportunity /
+    # _build_evidence tell a reader "could not check this" instead of silently
+    # treating an outage the same as a genuine "nothing found" (see
+    # _calendar_signal's/the Meeting+Email evidence lines' fetch_failed handling).
+    def _fetch_meeting_summaries() -> tuple[list[dict], bool]:
         try:
-            return meeting_store.list_meeting_summaries(limit=100)
+            return meeting_store.list_meeting_summaries(limit=100), False
         except Exception as e:
             logger.warning("Could not read meeting summaries for the playbook: %s", e)
-            return []
+            return [], True
 
-    def _fetch_calendar_events() -> list[dict]:
+    def _fetch_calendar_events() -> tuple[list[dict], bool]:
         try:
             # Past 2 weeks + future 2 weeks — wide enough to catch a recently
             # completed meeting ("technical review completed") as well as
             # anything upcoming, without pulling in stale history.
-            return calendar_client.fetch_meetings_window(now(), days_back=14, days_forward=14)
+            return calendar_client.fetch_meetings_window(now(), days_back=14, days_forward=14), False
         except Exception as e:
             logger.warning("Could not read calendar events for the playbook: %s", e)
-            return []
+            return [], True
 
-    def _fetch_gmail_cache() -> dict[str, list[dict]]:
+    def _fetch_gmail_cache() -> tuple[dict[str, list[dict]], bool]:
         try:
-            return _prefetch_gmail_evidence(opportunities)
+            return _prefetch_gmail_evidence(opportunities), False
         except Exception as e:
             logger.warning("Could not prefetch Gmail evidence for the playbook: %s", e)
-            return {}
+            return {}, True
 
     # These three are independent of each other (gmail_cache only needs
     # `opportunities`, not meeting_summaries/calendar_events) — run them
@@ -709,15 +964,18 @@ def build_actions(opportunities: list[dict], events: list[dict], today: date | N
         f_meetings = pool.submit(_fetch_meeting_summaries)
         f_calendar = pool.submit(_fetch_calendar_events)
         f_gmail = pool.submit(_fetch_gmail_cache)
-        meeting_summaries = f_meetings.result()
-        calendar_events = f_calendar.result()
-        gmail_cache = f_gmail.result()
+        meeting_summaries, meeting_fetch_failed = f_meetings.result()
+        calendar_events, calendar_fetch_failed = f_calendar.result()
+        gmail_cache, gmail_fetch_failed = f_gmail.result()
 
     events = events + _synthesize_commitment_events(opportunities, calendar_events, meeting_summaries)
 
     actions = []
     for opp in opportunities:
-        actions.extend(evaluate_opportunity(opp, events, today, meeting_summaries, calendar_events, gmail_cache))
+        actions.extend(evaluate_opportunity(
+            opp, events, today, meeting_summaries, calendar_events, gmail_cache,
+            meeting_fetch_failed, calendar_fetch_failed, gmail_fetch_failed,
+        ))
     for i, action in enumerate(actions, start=1):
         action["action_id"] = f"ACT-{i:03d}"
     return actions

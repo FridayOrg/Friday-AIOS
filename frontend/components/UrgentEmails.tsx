@@ -121,11 +121,19 @@ export default function UrgentEmails() {
   const [expandedActionId, setExpandedActionId] = useState<string | null>(null);
   const [horizonFilter, setHorizonFilter] = useState<"all" | Horizon>("all");
   const [localStatus, setLocalStatus] = useState<Record<string, LocalStatus>>({});
+  // Set when the backend couldn't reach HubSpot, or isn't connected to it at
+  // all — two different messages (see backend/app/actions_mapper.py's
+  // _WARNING_MESSAGES) so it's clear whether this is a temporary HubSpot
+  // outage or something to contact support about.
+  const [warning, setWarning] = useState<string | null>(null);
 
   useEffect(() => {
     fetch("/api/actions", { cache: "no-store" })
       .then((r) => r.json())
-      .then((d) => setActions(d.actions ?? []))
+      .then((d) => {
+        setActions(d.actions ?? []);
+        setWarning(d.warning ?? null);
+      })
       .catch(() => setActions([]))
       .finally(() => setLoading(false));
   }, []);
@@ -150,6 +158,11 @@ export default function UrgentEmails() {
 
   return (
     <div>
+      {warning && (
+        <div className="mb-2 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-[12px] text-amber-800">
+          {warning}
+        </div>
+      )}
       <div className="flex items-center justify-between mb-2 gap-2">
         <div className="flex items-center gap-1.5">
           {(["all", "Today", "This Week"] as const).map((h) => (

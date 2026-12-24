@@ -194,8 +194,12 @@ def calendar():
 def actions():
     """Today's Priorities / Tasks — Playbook rules computed fresh on every call
     (see actions_mapper.generate_actions), so due/overdue is always correct for
-    the real current date rather than frozen at whenever a script last ran."""
-    return {"actions": actions_mapper.generate_actions()}
+    the real current date rather than frozen at whenever a script last ran.
+    generate_actions() now returns {"actions": [...], "warning": str | None} —
+    `warning` is set when HubSpot itself is unreachable, or when this app
+    isn't configured with a HubSpot connection at all (two different
+    messages; see actions_mapper._WARNING_MESSAGES)."""
+    return actions_mapper.generate_actions()
 
 
 class ScheduleEventRequest(BaseModel):
