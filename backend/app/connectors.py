@@ -12,29 +12,33 @@ import httpx
 from cryptography.fernet import Fernet
 from fastapi import APIRouter, Header, HTTPException
 
-from . import config, db
+from . import config, db, outlook_client
 
 router = APIRouter(prefix="/integrations")
 _LOCK = threading.RLock()
 _records = {}
 _GOOGLE = "https://www.googleapis.com/auth/"
 _SCOPES = {
+    "outlook": "offline_access User.Read Mail.ReadWrite Mail.Send Calendars.ReadWrite",
     "gmail": _GOOGLE + "gmail.readonly " + _GOOGLE + "gmail.send",
     "calendar": _GOOGLE + "calendar.events",
     "fathom": "public_api",
     "hubspot": "oauth crm.objects.contacts.read crm.objects.companies.read crm.objects.deals.read crm.objects.owners.read",
 }
 _AUTH = {
+    "microsoft": "https://login.microsoftonline.com/common/oauth2/v2.0/authorize",
     "google": "https://accounts.google.com/o/oauth2/v2/auth",
     "hubspot": "https://app.hubspot.com/oauth/authorize",
     "fathom": "https://fathom.video/external/v1/oauth2/authorize",
 }
 _TOKEN = {
+    "microsoft": "https://login.microsoftonline.com/common/oauth2/v2.0/token",
     "google": "https://oauth2.googleapis.com/token",
     "hubspot": "https://api.hubapi.com/oauth/v3/token",
     "fathom": "https://api.fathom.ai/external/v1/oauth2/token",
 }
 _LEGACY = {
+    "outlook": None,
     "gmail": config.GMAIL_REFRESH_TOKEN,
     "calendar": config.GOOGLE_REFRESH_TOKEN,
     "hubspot": config.HUBSPOT_ACCESS_TOKEN,
@@ -43,11 +47,13 @@ _LEGACY = {
 
 
 def _vendor(provider):
+    if provider == "outlook":
+        return "microsoft"
     return "google" if provider in ("gmail", "calendar") else provider
 
 
 def _client(provider):
-    prefix = "GOOGLE_WEB" if _vendor(provider) == "google" else provider.upper()
+    prefix = "GOOGLE_WEB" if _vendor(provider) == "google" else _vendor(provider).upper()
     return {field: os.getenv(prefix + "_" + field.upper()) for field in ("client_id", "client_secret")}
 
 
@@ -118,6 +124,11 @@ def _exchange(provider, **grant):
     refresh = data.get("refresh_token") or grant.get("refresh_token")
     if not refresh or not data.get("access_token"):
         raise ValueError("Missing offline access")
+    if provider == "outlook" and grant["grant_type"] == "authorization_code":
+        granted = {s.split("/")[-1].lower() for s in data.get("scope", "").split()}
+        required = set(_SCOPES[provider].lower().split()) - {"offline_access"}
+        if not required <= granted:
+            raise HTTPException(403, "Missing Microsoft permissions.")
     if _vendor(provider) == "google" and grant["grant_type"] == "authorization_code" and not set(_SCOPES[provider].split()) <= set(data.get("scope", "").split()):
         raise ValueError("Incomplete permissions")
     return {"access": data["access_token"], "refresh": refresh,
@@ -133,7 +144,7 @@ def access(provider):
             return None
         if saved["expires"] <= time.time() + 90:
             try:
-                saved = _exchange(provider, grant_type="refresh_token", refresh_token=saved["refresh"])
+                saved = {**saved, **_exchange(provider, grant_type="refresh_token", refresh_token=saved["refresh"])}
                 _save(provider, saved)
             except Exception:
                 return None
@@ -188,6 +199,13 @@ def manage(provider: str, body: dict, x_connector_secret: str = Header("")):
         if provider not in _SCOPES:
             raise HTTPException(404, "Unknown integration.")
         action = body.get("action")
+        if provider == "outlook" and action == "workspace":
+            with _LOCK:
+                token = access(provider)
+                account = (record(provider) or {}).get("account")
+            if not token or not account:
+                raise HTTPException(409, "Reconnect Outlook.")
+            return outlook_client.run(token, account, body.get("payload"))
         if action == "disconnect":
             data = {}
         else:
@@ -199,12 +217,19 @@ def manage(provider: str, body: dict, x_connector_secret: str = Header("")):
                               response_type="code", scope=_SCOPES[provider], state=body["state"])
                 if _vendor(provider) == "google":
                     params.update(access_type="offline", prompt="consent select_account")
+                if provider == "outlook":
+                    params.update(prompt="select_account", code_challenge=body["challenge"],
+                                  code_challenge_method="S256")
                 return {"url": _AUTH[_vendor(provider)] + "?" + urlencode(params)}
             if action != "finish" or not body.get("code"):
                 raise HTTPException(400, "Invalid connection request.")
+            extra = {"code_verifier": body["verifier"]} if provider == "outlook" else {}
             data = _exchange(provider, grant_type="authorization_code", code=body["code"],
-                             redirect_uri=_callback(provider))
-            _verify(provider, data["access"])
+                             redirect_uri=_callback(provider), **extra)
+            if provider == "outlook":
+                data["account"] = outlook_client.verify(data["access"])
+            else:
+                _verify(provider, data["access"])
         with _LOCK:
             _save(provider, data)
         _clear_cache(provider)

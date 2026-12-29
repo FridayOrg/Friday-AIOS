@@ -21,6 +21,7 @@ export function startAdminSession(res: NextResponse) {
 export function endAdminSession(res: NextResponse) {
   res.cookies.delete(name);
   res.cookies.delete("friday_oauth");
+  res.cookies.delete("friday_pkce");
 }
 
 export function adminSession(req: NextRequest) {

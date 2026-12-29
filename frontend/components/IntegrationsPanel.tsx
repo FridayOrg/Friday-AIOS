@@ -2,6 +2,8 @@
 
 import { useEffect, useState } from "react";
 import { useSearchParams } from "next/navigation";
+import OutlookPanel from "./OutlookPanel";
+import { Mail } from "lucide-react";
 import { siGooglecalendar, siHubspot } from "simple-icons";
 
 interface Integration {
@@ -34,6 +36,12 @@ const INTEGRATIONS: Integration[] = [
     icon: siGooglecalendar,
   },
   {
+    key: "outlook",
+    name: "Microsoft Outlook",
+    description: "Read, draft and send email, and manage calendar events with one Microsoft account.",
+    owner: "Microsoft",
+  },
+  {
     key: "hubspot",
     name: "HubSpot",
     description: "Pipeline, deals, and revenue priorities",
@@ -50,6 +58,9 @@ const INTEGRATIONS: Integration[] = [
 ];
 
 function IntegrationIcon({ integration }: { integration: Integration }) {
+  if (integration.key === "outlook") {
+    return <div className="grid h-9 w-9 shrink-0 place-items-center rounded-lg bg-blue-600 text-white"><Mail size={21} /></div>;
+  }
   if (integration.imageSrc) {
     return (
       <div className="h-9 w-9 rounded-lg overflow-hidden shrink-0">
@@ -165,6 +176,7 @@ export default function IntegrationsPanel() {
           );
         })}
       </div>
+      {connections.outlook?.status === "Connected" && <OutlookPanel />}
     </section>
   );
 }
