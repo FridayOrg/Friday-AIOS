@@ -84,7 +84,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
-from . import actions_mapper, calendar_client, crm_metrics, db, fathom_client, gmail_client, industry_client, industry_store, meeting_store
+from . import connectors, actions_mapper, calendar_client, crm_metrics, db, fathom_client, gmail_client, industry_client, industry_store, meeting_store
 from .config import GOOGLE_CALENDAR_ID, INDUSTRY_UPDATES_REFRESH_SECRET, now
 from .industry_relevance import classify_updates
 from .context_loader import (
@@ -107,6 +107,7 @@ class ChatTurn(BaseModel):
     text: str
 
 app = FastAPI(title="Friday API", version="0.1.0")
+app.include_router(connectors.router)
 
 # Permissive CORS for local MVP development only (frontend runs on a different port).
 # Tighten this before any real deployment.
@@ -216,7 +217,8 @@ def _schedule_event(req: ScheduleEventRequest) -> dict:
     (see _execute_schedule_proposal below) — the actual Google Calendar
     write, date/time parsing included. Raises ValueError for a bad date/time,
     calendar_client.CalendarWriteError for anything Google-side."""
-    if not GOOGLE_CALENDAR_ID:
+    calendar_id = "primary" if connectors.record("calendar") is not None else GOOGLE_CALENDAR_ID
+    if not calendar_id:
         raise calendar_client.CalendarWriteError("GOOGLE_CALENDAR_ID not configured; cannot create events.")
 
     try:
@@ -227,7 +229,7 @@ def _schedule_event(req: ScheduleEventRequest) -> dict:
     end = start + timedelta(minutes=req.duration_minutes)
 
     result = calendar_client.create_event(
-        calendar_id=GOOGLE_CALENDAR_ID,
+        calendar_id=calendar_id,
         title=req.title,
         start_iso=start.isoformat(),
         end_iso=end.isoformat(),

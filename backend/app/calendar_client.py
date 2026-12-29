@@ -27,6 +27,8 @@ import logging
 import time
 from datetime import datetime, timedelta
 from functools import lru_cache
+
+from . import connectors
 from urllib.parse import quote
 
 import httpx
@@ -103,6 +105,8 @@ def _access_token() -> str | None:
     refreshing on every call — see gmail_client._access_token's docstring for
     why an unconditional refresh() here was both wasteful and a source of
     contention between concurrent calls."""
+    if connectors.record("calendar") is not None:
+        return connectors.access("calendar")
     creds = _credentials()
     if creds is None:
         return None
@@ -237,11 +241,12 @@ def _fetch_events_between(time_min: str, time_max: str) -> list[dict]:
     token = _access_token()
     if token is None:
         return []
-    if not GOOGLE_CALENDAR_ID:
+    calendar_id = "primary" if connectors.record("calendar") is not None else GOOGLE_CALENDAR_ID
+    if not calendar_id:
         logger.warning("GOOGLE_CALENDAR_ID not set; live calendar disabled.")
         return []
 
-    url = _EVENTS_URL.format(calendar_id=quote(GOOGLE_CALENDAR_ID, safe=""))
+    url = _EVENTS_URL.format(calendar_id=quote(calendar_id, safe=""))
     try:
         response = httpx.get(
             url,
@@ -303,6 +308,8 @@ def _write_credentials() -> Credentials | None:
 
 
 def _write_access_token() -> str | None:
+    if connectors.record("calendar") is not None:
+        return connectors.access("calendar")
     creds = _write_credentials()
     if creds is None:
         return None

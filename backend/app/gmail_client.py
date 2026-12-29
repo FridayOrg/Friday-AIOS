@@ -28,6 +28,8 @@ from datetime import datetime, timezone
 from email.mime.text import MIMEText
 from functools import lru_cache
 
+from . import connectors
+
 import httpx
 from google.auth.transport.requests import Request as GoogleAuthRequest
 from google.oauth2.credentials import Credentials
@@ -76,6 +78,8 @@ def _access_token() -> str | None:
     extra OAuth round trip, and running several of these concurrently (see
     playbook._prefetch_gmail_evidence) serialized on that redundant refresh
     rather than actually running in parallel."""
+    if connectors.record("gmail") is not None:
+        return connectors.access("gmail")
     creds = _credentials()
     if creds is None:
         return None
@@ -297,6 +301,8 @@ def _send_credentials() -> Credentials | None:
 
 
 def _send_access_token() -> str | None:
+    if connectors.record("gmail") is not None:
+        return connectors.access("gmail")
     creds = _send_credentials()
     if creds is None:
         return None

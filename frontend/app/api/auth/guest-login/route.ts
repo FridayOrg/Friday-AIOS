@@ -1,3 +1,4 @@
+import { endAdminSession } from "@/lib/connectorSession";
 import { NextResponse } from "next/server";
 import { AUTH_COOKIE, COOKIE_MAX_AGE_SECONDS, GUEST_SESSION } from "@/lib/auth";
 
@@ -14,5 +15,6 @@ export async function POST() {
     path: "/",
     maxAge: COOKIE_MAX_AGE_SECONDS,
   });
+  endAdminSession(res);
   return res;
 }

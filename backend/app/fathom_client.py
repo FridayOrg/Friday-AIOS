@@ -23,7 +23,9 @@ import time
 
 import httpx
 
-from .config import FATHOM_API_KEY, FATHOM_WEBHOOK_SECRET
+from .config import FATHOM_WEBHOOK_SECRET
+from . import connectors
+from concurrent.futures import ThreadPoolExecutor
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +38,8 @@ def verify_webhook_signature(webhook_id: str, timestamp: str, raw_body: bytes, s
     """True iff the webhook's signature checks out against FATHOM_WEBHOOK_SECRET.
     Never raises — any malformed input (bad timestamp, bad secret encoding, a
     missing header) just fails verification rather than crashing the endpoint."""
+    if connectors.record("fathom") is not None:
+        return False  # Never import the old account?s webhook after switching.
     if not FATHOM_WEBHOOK_SECRET:
         logger.warning("FATHOM_WEBHOOK_SECRET not set; rejecting webhook (cannot verify).")
         return False
@@ -143,16 +147,18 @@ def list_meetings(limit: int = 20, **params) -> list[dict]:
     """Calls Fathom's GET /meetings directly — for backfilling past meetings or
     a manual refresh, separate from the webhook path. Empty list (never an
     exception) on any failure: missing key, unreachable, or a bad response."""
-    if not FATHOM_API_KEY:
+    token = connectors.access("fathom")
+    oauth = connectors.record("fathom") is not None
+    if not token:
         logger.warning("FATHOM_API_KEY not set; cannot list meetings from Fathom.")
         return []
 
     try:
         response = httpx.get(
             f"{_API_BASE}/meetings",
-            headers={"X-Api-Key": FATHOM_API_KEY},
+            headers={"Authorization": "Bearer " + token} if oauth else {"X-Api-Key": token},
             params={
-                "include_summary": "true",
+                **({} if oauth else {"include_summary": "true"}),
                 "include_action_items": "true",
                 **params,
             },
@@ -169,5 +175,22 @@ def list_meetings(limit: int = 20, **params) -> list[dict]:
         return []
 
     items = response.json().get("items", [])
+    if oauth and items:
+        def load_summary(item):
+            recording = item.get("recording_id")
+            if not recording:
+                return
+            try:
+                response = httpx.get(
+                    f"{_API_BASE}/recordings/{recording}/summary",
+                    headers={"Authorization": "Bearer " + token}, timeout=_TIMEOUT_SECONDS,
+                )
+                response.raise_for_status()
+                payload = response.json()
+                item["default_summary"] = payload.get("summary", payload)
+            except (httpx.HTTPError, ValueError):
+                logger.warning("Fathom summary unavailable for %s", recording)
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            list(pool.map(load_summary, items[:limit]))
     meetings = [m for m in (_extract_meeting(item) for item in items) if m is not None]
     return meetings[:limit]

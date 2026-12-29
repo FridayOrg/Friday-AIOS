@@ -13,7 +13,7 @@ export const GUEST_SESSION = "guest";
 // so it's the one area kept out of guest sessions entirely (no nav tab, no page, no
 // API access — not even a locked placeholder, it's just not there for a guest).
 export const GUEST_HOME = "/";
-const GUEST_BLOCKED_PREFIXES = ["/proposals", "/api/proposals"];
+const GUEST_BLOCKED_PREFIXES = ["/proposals", "/api/proposals", "/api/integrations"];
 
 export function isGuestBlocked(pathname: string): boolean {
   return GUEST_BLOCKED_PREFIXES.some((p) => pathname === p || pathname.startsWith(p + "/"));

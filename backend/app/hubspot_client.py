@@ -51,7 +51,7 @@ from datetime import datetime, timezone
 
 import httpx
 
-from .config import HUBSPOT_ACCESS_TOKEN
+from . import connectors
 
 logger = logging.getLogger(__name__)
 
@@ -82,11 +82,11 @@ QUALIFIED_LIFECYCLE_STAGES = {"marketingqualifiedlead", "salesqualifiedlead", "o
 
 
 def is_configured() -> bool:
-    return bool(HUBSPOT_ACCESS_TOKEN)
+    return bool(connectors.access("hubspot"))
 
 
 def _headers() -> dict:
-    return {"Authorization": f"Bearer {HUBSPOT_ACCESS_TOKEN}"}
+    return {"Authorization": "Bearer " + (connectors.access("hubspot") or "")}
 
 
 def _get_paginated(path: str, params: dict | None = None) -> list[dict]:

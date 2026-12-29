@@ -1,5 +1,6 @@
 .env
 .venv/
+.connectors/
 __pycache__/
 *.pyc
 node_modules/

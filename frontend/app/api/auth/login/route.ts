@@ -1,3 +1,4 @@
+import { startAdminSession } from "@/lib/connectorSession";
 import { NextRequest, NextResponse } from "next/server";
 import { ADMIN_SESSION, AUTH_COOKIE, COOKIE_MAX_AGE_SECONDS } from "@/lib/auth";
 
@@ -31,5 +32,6 @@ export async function POST(request: NextRequest) {
     path: "/",
     maxAge: COOKIE_MAX_AGE_SECONDS,
   });
+  startAdminSession(res);
   return res;
 }

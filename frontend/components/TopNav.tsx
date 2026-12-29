@@ -7,7 +7,7 @@ import {
   LayoutDashboard,
   Building2,
   CheckSquare,
-  User,
+  Settings,
   FileText,
   Briefcase,
   Target,
@@ -23,7 +23,7 @@ const NAV_ITEMS = [
   { href: "/goals", label: "Goals", icon: Target },
   { href: "/company", label: "Company", icon: Building2 },
   { href: "/tasks", label: "Tasks", icon: CheckSquare },
-  { href: "/profile", label: "Profile", icon: User },
+  { href: "/settings", label: "Settings", icon: Settings },
   // Admin only — still in testing, so it's left out of a guest's nav entirely
   // rather than shown locked (see navItemsFor() below and lib/auth.ts).
   { href: "/proposals", label: "Proposal Generator", icon: FileText, adminOnly: true },
