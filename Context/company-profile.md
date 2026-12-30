@@ -20,6 +20,7 @@ BookMySales.ai's stated mission is to democratize world-class sales development:
 
 Operationally, this translates into:
 
+
 *"We build, run, and guarantee a done-for-you sales meeting pipeline, combining AI-driven prospecting and outreach with human strategic oversight, so B2B teams can spend their time closing, not chasing."*
 
 This mission breaks down into the company's core operating commitments:
@@ -84,4 +85,4 @@ As a company founded in 2025, BookMySales.ai is currently in its **launch phase*
 
 ---
 
-*This document describes BookMySales.ai as a company: its vision, mission, what it does, who it serves, and how it operates. Team-specific and client-specific information are covered in separate context files.*
+This document describes BookMySales.ai as a company, its vision, mission, what it does, who it serves, and how it operates. Team-specific and client-specific information are covered in separate context files.

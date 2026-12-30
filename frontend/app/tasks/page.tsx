@@ -2,6 +2,7 @@
 
 import { useEffect, useMemo, useState } from "react";
 import { CheckSquare } from "lucide-react";
+import DealEmailSignal from "@/components/DealEmailSignal";
 
 // tasks.json is deliberately not shown here — "Today's Priorities" replaces
 // the old task list entirely rather than merging it in; this page now shows
@@ -155,6 +156,7 @@ export default function TasksPage() {
                   </div>
                   {expanded && (
                     <div className="mt-1 text-xs text-slate-600 leading-snug bg-gray-50 rounded-md px-3 py-2">
+                      <DealEmailSignal opportunityId={a.opportunityId} />
                       <p>{a.whyNow}</p>
                       {a.notes && <p className="mt-1 text-slate-500">{a.notes}</p>}
                     </div>

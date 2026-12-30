@@ -186,11 +186,22 @@ def _status(provider):
     return {"status": status, "ready": all(_client(provider).values())}
 
 
-@router.post("/{provider}")
-def manage(provider: str, body: dict, x_connector_secret: str = Header("")):
+def _authorize(x_connector_secret: str):
     secret = os.getenv("CONNECTOR_SECRET")
     if not secret or not secrets.compare_digest(x_connector_secret.encode(), secret.encode()):
         raise HTTPException(403, "Connector admin access required.")
+
+
+@router.get("/gmail/deals/{deal_id}")
+def deal_email_signal(deal_id: str, x_connector_secret: str = Header("")):
+    _authorize(x_connector_secret)
+    from .deal_email import signal
+    return signal(deal_id)
+
+
+@router.post("/{provider}")
+def manage(provider: str, body: dict, x_connector_secret: str = Header("")):
+    _authorize(x_connector_secret)
     if not os.getenv("CONNECTOR_ORIGIN") or not os.getenv("CONNECTOR_ENCRYPTION_KEY"):
         raise HTTPException(503, "Configure connector origin and encryption key.")
     try:

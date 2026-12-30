@@ -18,6 +18,7 @@
 
 import { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
+import DealEmailSignal from "./DealEmailSignal";
 
 type Horizon = "Today" | "This Week";
 type LocalStatus = "done" | "in_progress" | "dismissed";
@@ -29,6 +30,7 @@ interface Evidence {
 
 interface Action {
   actionId: string;
+  opportunityId: string;
   priority: string; // "Critical" | "High" | "Low" — as given in actions.json
   action: string;
   owner: string;
@@ -220,12 +222,13 @@ export default function UrgentEmails() {
                 </div>
                 {expanded && (
                   <div className="mt-2 text-xs text-slate-600 leading-snug bg-slate-50 rounded-md px-2.5 py-2 space-y-1.5">
-                    {item.action.evidence?.map((e, i) => (
+                    {item.action.evidence?.filter(e => e.source !== "Email" || !item.action.opportunityId?.startsWith("HS-")).map((e, i) => (
                       <p key={i}>
                         <span className="font-medium text-slate-700">{e.source} signal: </span>
                         {e.signal}
                       </p>
                     ))}
+                    <DealEmailSignal opportunityId={item.action.opportunityId} />
                     <p className="pt-1 border-t border-slate-200">
                       <span className="font-medium text-slate-700">Friday recommendation: </span>
                       {item.action.whyNow}

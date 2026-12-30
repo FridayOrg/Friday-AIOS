@@ -84,7 +84,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
-from . import connectors, actions_mapper, calendar_client, crm_metrics, db, fathom_client, gmail_client, industry_client, industry_store, meeting_store
+from . import company_context, connectors, actions_mapper, calendar_client, crm_metrics, db, fathom_client, gmail_client, industry_client, industry_store, meeting_store
 from .config import GOOGLE_CALENDAR_ID, INDUSTRY_UPDATES_REFRESH_SECRET, now
 from .industry_relevance import classify_updates
 from .context_loader import (
@@ -108,6 +108,7 @@ class ChatTurn(BaseModel):
 
 app = FastAPI(title="Friday API", version="0.1.0")
 app.include_router(connectors.router)
+app.include_router(company_context.router)
 
 # Permissive CORS for local MVP development only (frontend runs on a different port).
 # Tighten this before any real deployment.

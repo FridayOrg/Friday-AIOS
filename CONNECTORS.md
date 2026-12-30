@@ -39,6 +39,10 @@ Use one backend process. Token refresh is locked in process and records are cach
 - Calendar uses the authorized account's primary calendar. Gmail can read and send. HubSpot supplies live playbook reads. The demo CRM dashboard retains its existing data source.
 - After Fathom OAuth, use the existing meeting refresh action. The old static webhook is blocked to avoid mixing accounts. OAuth webhook registration is outside this setup.
 
+## Company context
+
+The Company editor sends text and extracted document content to the backend. The backend reads committed Context files until an admin edits a section. Runtime edits override those defaults in Context/.edits, or in COMPANY_CONTEXT_DIR when set. Mount that directory on persistent storage to keep edits across Render redeployments. The default Render filesystem is temporary. Do not upload confidential material to a shared demo.
+
 ## Offline checks
 
 Run `.venv/Scripts/python.exe -m unittest backend.test_connectors -v` from the repository root. Tests use temporary encrypted storage and simulated provider responses.

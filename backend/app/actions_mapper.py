@@ -1,6 +1,6 @@
-"""Runs the Playbook rules (playbook.py) over every live HubSpot deal plus
-mock-data/opportunities.json (for demo deals that aren't real HubSpot
-records) and mock-data/events.json, to produce Actions (tab 40).
+"""Runs the Playbook rules (playbook.py) over every live, currently-open HubSpot
+deal to produce Actions (tab 40). Real data only — no mock/demo deals are mixed
+in here, so Actions/Priorities/Tasks never show a fictional account.
 
 generate_actions() is called live by GET /actions in main.py on every request,
 so "due today" / "overdue" are always computed against the real current date —
@@ -14,11 +14,9 @@ quick manual check — it just prints the count rather than writing a file.
 Every OPEN deal in HubSpot is pulled in automatically via
 playbook.build_all_live_opportunities() — there is no hand-picked list of
 company names to keep up to date; a brand-new deal created in HubSpot shows
-up here the next time this runs, with no code change. Demo deals that only
-ever existed in mock-data/opportunities.json (never real HubSpot records) are
-kept as-is, so the fictional parts of the demo keep working. If a mock
-record's account name happens to match a real live deal, the live version
-wins and the mock one is dropped, so nothing doubles up.
+up here the next time this runs, with no code change. If HubSpot itself is
+unreachable or not configured, this returns no actions at all (plus a warning)
+rather than falling back to any mock/demo data.
 
 No contact name is hardcoded here for any of these — matching against live
 Meeting/Calendar/Email data is done by account name alone
@@ -26,16 +24,11 @@ Meeting/Calendar/Email data is done by account name alone
 any of these deals to fetch live.
 """
 
-import json
 import logging
 
-from .config import MOCK_DATA_DIR
 from .playbook import build_actions, build_all_live_opportunities
 
 logger = logging.getLogger(__name__)
-
-OPPORTUNITIES_PATH = MOCK_DATA_DIR / "opportunities.json"
-EVENTS_PATH = MOCK_DATA_DIR / "events.json"
 
 # account name (lowercased) -> hand-written suggestion text, used verbatim in
 # place of the rule's generic phrasing — see playbook._action's
@@ -57,39 +50,27 @@ _ACTION_OVERRIDES: dict[str, str] = {}
 # to fix, should clear up on its own).
 _WARNING_MESSAGES = {
     "config": "Friday isn't fully connected to HubSpot yet. This is a setup issue on our side — please contact us so we can fix it.",
-    "hubspot": "Could not reach HubSpot just now, so some live deals may be missing or out of date. This looks like a temporary HubSpot-side issue — it should resolve on its own; let us know if it persists.",
+    "hubspot": "Could not reach HubSpot just now, so live deals may be missing or out of date. This looks like a temporary HubSpot-side issue — it should resolve on its own; let us know if it persists.",
 }
 
 
 def generate_actions() -> dict:
-    mock_opportunities = json.loads(OPPORTUNITIES_PATH.read_text(encoding="utf-8"))
-    events = json.loads(EVENTS_PATH.read_text(encoding="utf-8"))
-    mock_by_account = {(o.get("account") or "").strip().lower(): o for o in mock_opportunities}
+    opportunities, live_error = build_all_live_opportunities()
 
-    live_opportunities, live_error = build_all_live_opportunities()
-
-    for live_opp in live_opportunities:
-        account_key = (live_opp.get("account") or "").strip().lower()
-        mock_record = mock_by_account.get(account_key)
-        override = _SUGGESTION_OVERRIDES.get(account_key) or (mock_record or {}).get("suggestion_override")
+    for opp in opportunities:
+        account_key = (opp.get("account") or "").strip().lower()
+        override = _SUGGESTION_OVERRIDES.get(account_key)
         if override:
-            live_opp["suggestion_override"] = override
-        action_override = _ACTION_OVERRIDES.get(account_key) or (mock_record or {}).get("action_override")
+            opp["suggestion_override"] = override
+        action_override = _ACTION_OVERRIDES.get(account_key)
         if action_override:
-            live_opp["action_override"] = action_override
-
-    live_accounts = {(o.get("account") or "").strip().lower() for o in live_opportunities}
-    # Demo deals that are purely mock (not real HubSpot records) stay as-is.
-    # A mock record whose account name matches a real live deal is dropped —
-    # the live version replaces it rather than showing both.
-    opportunities = [o for o in mock_opportunities if (o.get("account") or "").strip().lower() not in live_accounts]
-    opportunities += live_opportunities
+            opp["action_override"] = action_override
 
     if live_error:
-        logger.warning("Live HubSpot fetch issue (%s) — showing mock/demo deals only.", live_error)
+        logger.warning("Live HubSpot fetch issue (%s) — no actions to show.", live_error)
 
     return {
-        "actions": build_actions(opportunities, events),
+        "actions": build_actions(opportunities, []),
         "warning": _WARNING_MESSAGES.get(live_error),
     }
 

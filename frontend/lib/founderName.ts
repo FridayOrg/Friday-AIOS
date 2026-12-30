@@ -1,16 +1,18 @@
 "use client";
 
 // Resolves the name used in greetings ("Good morning, X") across the app.
-// No accounts/auth exist in this MVP (see app/profile/page.tsx's own note on
-// that), so there's no per-user identity to key off — this is a per-browser
-// preference, same pattern as AskFriday.tsx's VOICE_OUT_KEY localStorage flag.
+// No accounts/auth exist in this MVP (see components/ProfileDetails.tsx's own
+// note on that), so there's no per-user identity to key off — this is a
+// per-browser preference, same pattern as AskFriday.tsx's VOICE_OUT_KEY
+// localStorage flag.
 //
 // Resolution order:
 //   1. A name the person explicitly set (saved in localStorage, via the
-//      Profile page) — always wins once set.
+//      Settings > Profile tab) — always wins once set.
 //   2. Falls back to the real CEO name already readable from Context/team.md
-//      (via /api/context), same source app/profile/page.tsx uses, so a fresh
-//      browser still greets correctly rather than showing a placeholder.
+//      (via /api/context), same source components/ProfileDetails.tsx uses,
+//      so a fresh browser still greets correctly rather than showing a
+//      placeholder.
 //   3. "Founder" if neither is available yet (e.g. context still loading).
 
 import { useEffect, useState } from "react";
@@ -31,8 +33,8 @@ interface ContextFile {
   content: string;
 }
 
-// Same regex app/profile/page.tsx's parseCeoFromTeamDoc uses, kept here too
-// (just the name capture) so this hook has no dependency on that page.
+// Same regex components/ProfileDetails.tsx's parseCeoFromTeamDoc uses, kept
+// here too (just the name capture) so this hook has no dependency on that page.
 export function parseCeoNameFromTeamDoc(content: string): string | null {
   const match = content.match(/\*\*([^,*]+),\s*([^(*]+?)\s*\([^)]+\)\*\*/);
   if (!match || !/CEO/i.test(match[2])) return null;

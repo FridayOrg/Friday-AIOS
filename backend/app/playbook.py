@@ -88,8 +88,7 @@ def _action(rule: str, opp: dict, today: date, **fields) -> dict:
         "value": opp.get("value"),
         # The CRM's own expected close date (not this action's own due date,
         # which is when Friday wants a follow-up — two independent dates
-        # that happen to coincide sometimes). Live for Northstar/OakBridge/
-        # Stonegate, mock-data/opportunities.json for every other deal.
+        # that happen to coincide sometimes). Always live, from HubSpot.
         "expected_close": opp.get("expected_close"),
         "rule": rule,
         "source": source,
@@ -140,10 +139,10 @@ def _synthesize_commitment_events(
 ) -> list[dict]:
     """Bridges Fathom meeting-summary commitments into the events shape
     _future_commitment_event (R-003's trigger) and _has_pending_seller_
-    commitment (R-004's trigger) already know how to read — for opportunities
-    flagged `"live_commitments_from_calendar"` (currently Northstar and
-    OakBridge, which have NO mock-data/events.json record to read a
-    commitment_due from at all).
+    commitment (R-004's trigger) already know how to read — for every
+    opportunity (all of them are live HubSpot deals, flagged
+    `"live_commitments_from_calendar"` by build_all_live_opportunities, with
+    no mock-data commitment_due to read instead).
 
     Deliberately NOT sourced from live Calendar events anymore (an earlier
     version of this function synthesized a commitment from ANY future
@@ -193,26 +192,6 @@ def _missing_core_fields(opp: dict) -> list[str]:
     return missing
 
 
-# Maps each event_type onto which evidence bucket it belongs in, for the "Why?"
-# panel's per-source breakdown (CRM / Meeting / Email / Calendar) — exactly one
-# line per source, matching the brief's "CRM signal / Meeting signal / Email
-# signal / Calendar signal" structure. CRM Note and Task are intentionally left
-# unmapped: their content (an internal note on the deal, a pending CRM task) is
-# already folded into _crm_signal()'s single synthesized CRM line via the
-# opportunity's own stage/next_action fields, so mapping them here would create
-# a second, redundant CRM entry. Meeting and Calendar are deliberately NOT
-# derived from mock-data/events.json — they come from the real Meeting Summary
-# (Fathom, via db.py) and real Calendar (Google Calendar, via calendar_client.py)
-# features instead, see _matching_meeting_summaries()/_matching_calendar_events()
-# below, so the "Why?" panel reflects what those two features actually show.
-_EVIDENCE_BUCKET = {
-    "Email": "Email",
-}
-
-
-def _opportunity_events(opp_id: str, events: list[dict]) -> list[dict]:
-    return [e for e in events if e["opportunity_id"] == opp_id]
-
 
 def _crm_signal(opp: dict) -> str:
     """The deal's own CRM-record state, synthesized into one sentence — always
@@ -234,13 +213,13 @@ def _crm_signal(opp: dict) -> str:
 
 def _find_hubspot_deal(account: str) -> tuple[dict | None, dict, bool]:
     """The live HubSpot deal whose company name (deal.org_name) matches
-    `account`, plus a {stage_id: stage_name} lookup — shared by
-    _hubspot_crm_signal (evidence text) and build_live_opportunity (the
-    opportunity record itself). Returns (match, stage_names, fetch_failed):
-    match is None either when nothing matched or when the fetch itself
-    failed — fetch_failed distinguishes the two, so callers (specifically
-    _hubspot_crm_signal) can tell a reader "could not reach HubSpot" instead
-    of silently treating an outage the same as a genuine no-match."""
+    `account`, plus a {stage_id: stage_name} lookup — used by
+    _hubspot_crm_signal to build the "Why?" panel's CRM evidence line.
+    Returns (match, stage_names, fetch_failed): match is None either when
+    nothing matched or when the fetch itself failed — fetch_failed
+    distinguishes the two, so callers (specifically _hubspot_crm_signal) can
+    tell a reader "could not reach HubSpot" instead of silently treating an
+    outage the same as a genuine no-match."""
     account = (account or "").strip().lower()
     if not account:
         return None, {}, False
@@ -255,17 +234,15 @@ def _find_hubspot_deal(account: str) -> tuple[dict | None, dict, bool]:
 
 
 def _hubspot_crm_signal(opp: dict) -> str | None:
-    """Live CRM signal sourced from the real, connected HubSpot pipeline
-    instead of this opportunity's mock-data/opportunities.json record — used
-    only for opportunities flagged `"crm_source": "hubspot"` (currently just
-    Northstar, as a proof that the CRM evidence line can come from the actual
-    system of record rather than the demo CRM snapshot). Matched by company
-    name (HubSpot's deal.org_name) against the opportunity's `account` field —
-    returns None (caller falls back to _crm_signal) if no matching deal is
-    found, so a live-data gap never breaks the Why? panel. If HubSpot itself
-    was unreachable, says so explicitly instead of silently falling back, so
-    the "Why?" panel never looks like a confirmed "no data" when really
-    nothing could be checked."""
+    """Live CRM signal sourced from the real, connected HubSpot pipeline —
+    used for every opportunity, since all of them are now live HubSpot deals
+    (flagged `"crm_source": "hubspot"` by build_all_live_opportunities).
+    Matched by company name (HubSpot's deal.org_name) against the
+    opportunity's `account` field — returns None (caller falls back to
+    _crm_signal) if no matching deal is found, so a live-data gap never
+    breaks the Why? panel. If HubSpot itself was unreachable, says so
+    explicitly instead of silently falling back, so the "Why?" panel never
+    looks like a confirmed "no data" when really nothing could be checked."""
     match, stage_names, fetch_failed = _find_hubspot_deal(opp.get("account"))
     if fetch_failed:
         return "Could not reach HubSpot just now, so this deal's live CRM details could not be checked."
@@ -286,54 +263,11 @@ def _hubspot_crm_signal(opp: dict) -> str | None:
     return base
 
 
-def build_live_opportunity(opportunity_id: str, account: str, contact_person: str | None = None) -> dict | None:
-    """Builds a full opportunity record (same shape as mock-data/
-    opportunities.json's entries) entirely from the live HubSpot deal
-    matching `account` — for opportunities with NO mock-data record at all
-    (currently just Northstar), so the whole rule engine (R-001..R-006) runs
-    against live CRM data, not a demo snapshot. `crm_source`/`email_source`
-    are set so _build_evidence also sources those lines live (HubSpot/Gmail);
-    `live_commitments_from_calendar` tells build_actions() to synthesize an
-    R-003 trigger event from the live Calendar match (see
-    _synthesize_commitment_events) since there's no mock-data/events.json
-    commitment_due to read for this opportunity. Returns None if no matching
-    HubSpot deal exists or HubSpot is unreachable — caller decides how to
-    handle a live opportunity that's gone missing from its source system."""
-    match, stage_names, _fetch_failed = _find_hubspot_deal(account)
-    if not match:
-        return None
-    return {
-        "opportunity_id": opportunity_id,
-        "source_system": "HubSpot",
-        "source_record_id": match["id"],
-        "deal": match.get("title") or account,
-        "account": account,
-        "contact_person": contact_person,
-        "owner": match.get("owner_name"),
-        "revenueos_stage": stage_names.get(match.get("stage_id"), match.get("stage_id")),
-        "status": "Open" if match.get("status") == "open" else "Closed",
-        "value": match.get("value"),
-        "currency": "GBP",
-        "expected_close": (match.get("expected_close_date") or "")[:10] or None,
-        # HubSpot's native "Next step" deal property (hs_next_step) — reads as
-        # the opportunity's next_action here so R-004 (a pending commitment
-        # still needs following up on) can fire for live deals, same as it
-        # does for mock ones, instead of always falling through to R-001's
-        # generic "no next action on file" for lack of this one field.
-        "next_action": match.get("next_step"),
-        "next_action_due": None,
-        "crm_source": "hubspot",
-        "email_source": "gmail",
-        "live_commitments_from_calendar": True,
-    }
-
-
 def build_all_live_opportunities() -> tuple[list[dict], str | None]:
     """Every OPEN HubSpot deal, built into the same opportunity shape the rule
-    engine expects — automatic, not limited to a hand-picked list of company
-    names the way build_live_opportunity() (one named deal at a time) is used
-    in actions_mapper.py today. This is what makes a brand-new HubSpot deal
-    show up without anyone adding its name to a list first.
+    engine expects — automatic, not a hand-picked list of company names to
+    keep up to date. This is what makes a brand-new HubSpot deal show up
+    without anyone adding its name to a list first.
 
     Returns (opportunities, error). error is:
     - None on success.
@@ -387,9 +321,9 @@ def build_all_live_opportunities() -> tuple[list[dict], str | None]:
 
 def _matching_gmail_emails(opp: dict, limit: int = 5) -> list[dict]:
     """Live inbox messages whose SUBJECT names this opportunity's account —
-    via Gmail search — used only for opportunities flagged `"email_source":
-    "gmail"` (currently just Northstar), so the Email evidence line comes
-    from a real email rather than mock-data/events.json.
+    via Gmail search — used for every opportunity (all of them are flagged
+    `"email_source": "gmail"` by build_all_live_opportunities), so the Email
+    evidence line always comes from a real email, never mock data.
 
     Matches on `subject:` specifically rather than a full-text/body search:
     a deliberate subject line naming the account (e.g. "Northstar Legal:
@@ -505,7 +439,6 @@ def _calendar_signal(opp: dict, calendar_events: list[dict], today: date, fetch_
 
 def _build_evidence(
     opp: dict,
-    events: list[dict],
     today: date,
     meeting_summaries: list[dict],
     calendar_events: list[dict],
@@ -517,21 +450,16 @@ def _build_evidence(
     """The full per-source evidence list backing one opportunity's action, for
     the "Why?" panel — CRM, Meeting, Email and Calendar signals, each labeled
     by source so the UI can show the combination that produced the
-    recommendation rather than one flattened sentence. Meeting and Calendar
-    come from the real Meeting Summary / Calendar features, not mock events.
-
-    `evidence_exclude` (opportunities.json, optional) drops listed sources from
-    the panel entirely. `crm_source: "hubspot"` (opportunities.json, optional)
-    sources the CRM line from the real, connected HubSpot pipeline instead of
-    this mock opportunity record (falls back to the mock record if no matching
-    HubSpot deal is found). Either way, this only changes the evidence LINE;
-    the rule engine itself still reads the opportunity's own CRM fields
-    (stage, close date, etc.) as normal, so which rule fires is unaffected."""
+    recommendation rather than one flattened sentence. Every signal is real:
+    CRM and Email come from the live, connected HubSpot/Gmail accounts;
+    Meeting and Calendar come from the real Meeting Summary / Calendar
+    features. This only changes the evidence LINE; the rule engine itself
+    still reads the opportunity's own CRM fields (stage, close date, etc.) as
+    normal, so which rule fires is unaffected."""
     excluded = set(opp.get("evidence_exclude") or [])
     evidence = []
     if "CRM" not in excluded:
-        signal = _hubspot_crm_signal(opp) if opp.get("crm_source") == "hubspot" else None
-        evidence.append({"source": "CRM", "signal": signal or _crm_signal(opp)})
+        evidence.append({"source": "CRM", "signal": _hubspot_crm_signal(opp) or _crm_signal(opp)})
 
     if "Meeting" not in excluded:
         if meeting_fetch_failed:
@@ -542,31 +470,19 @@ def _build_evidence(
                 if text:
                     evidence.append({"source": "Meeting", "signal": text})
 
-    if opp.get("email_source") == "gmail":
-        if "Email" not in excluded:
-            if gmail_fetch_failed:
-                evidence.append({"source": "Email", "signal": "Could not check Gmail right now (connection issue)."})
-            else:
-                account = (opp.get("account") or "").strip()
-                matches = gmail_cache[account] if gmail_cache is not None and account in gmail_cache else _matching_gmail_emails(opp)
-                # Most recent only — one Email line per source, same as every
-                # other evidence bucket, not a dump of every matching thread.
-                mail = matches[0] if matches else None
-                if mail:
-                    text = mail.get("summary") or mail.get("snippet") or mail.get("subject") or ""
-                    if text:
-                        evidence.append({"source": "Email", "signal": f"{text} (Live from Gmail: \"{mail.get('subject', '')}\")"})
-    else:
-        for e in sorted(_opportunity_events(opp["opportunity_id"], events), key=lambda e: e.get("date", "")):
-            bucket = _EVIDENCE_BUCKET.get(e.get("event_type"))
-            if not bucket or bucket in excluded:
-                continue
-            decision = e.get("commitment_or_decision")
-            # "Pending" is a status placeholder, not narrative evidence — fall back
-            # to the summary so the Why? panel shows something a reader can act on.
-            text = decision if decision and decision.strip().lower() != "pending" else e.get("summary") or ""
-            if text:
-                evidence.append({"source": bucket, "signal": text})
+    if "Email" not in excluded:
+        if gmail_fetch_failed:
+            evidence.append({"source": "Email", "signal": "Could not check Gmail right now (connection issue)."})
+        else:
+            account = (opp.get("account") or "").strip()
+            matches = gmail_cache[account] if gmail_cache is not None and account in gmail_cache else _matching_gmail_emails(opp)
+            # Most recent only — one Email line per source, same as every
+            # other evidence bucket, not a dump of every matching thread.
+            mail = matches[0] if matches else None
+            if mail:
+                text = mail.get("summary") or mail.get("snippet") or mail.get("subject") or ""
+                if text:
+                    evidence.append({"source": "Email", "signal": f"{text} (Live from Gmail: \"{mail.get('subject', '')}\")"})
 
     if "Calendar" not in excluded:
         evidence.append({"source": "Calendar", "signal": _calendar_signal(opp, calendar_events, today, calendar_fetch_failed)})
@@ -689,7 +605,16 @@ def _ai_full_judgment(opp: dict, evidence: list[dict], today: date) -> dict | No
     priority = data.get("priority")
     if priority not in _PRIORITY_ORDER:
         priority = "Medium"
-    due = today.isoformat() if data.get("due") == "today" else _next_business_day(_next_business_day(today)).isoformat()
+    # "today" is the AI's own direct claim ("this needs attention right now"),
+    # not a date it's computing, so it's fair to show as a real due date. But
+    # there was previously a second case — the AI saying "this_week" got
+    # silently turned into a fixed "today + 2 business days", an invented
+    # specific deadline with no real date behind it anywhere (no HubSpot
+    # field, no meeting commitment, nothing). That's removed: "this_week"
+    # now carries no due date at all (classify_task's existing "no_date"
+    # bucket already handles this honestly — "no fixed deadline" rather than
+    # a fabricated one).
+    due = today.isoformat() if data.get("due") == "today" else None
     action = (data.get("action") or "Review this deal").strip()[:200]
     return {"priority": priority, "due": due, "action": action, "recommendation": recommendation}
 
@@ -713,7 +638,7 @@ def evaluate_opportunity(
     actions = []
     value = opp.get("value")
     evidence = _build_evidence(
-        opp, events, today, meeting_summaries, calendar_events, gmail_cache,
+        opp, today, meeting_summaries, calendar_events, gmail_cache,
         meeting_fetch_failed, calendar_fetch_failed, gmail_fetch_failed,
     )
     calendar_note = next((e["signal"] for e in evidence if e["source"] == "Calendar"), "")

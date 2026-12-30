@@ -1,20 +1,24 @@
-"""Loads company context (context/*.md), mock operational data (mock-data/*.json),
-and live connector data (Google Calendar, Pipedrive CRM, Fathom meeting summaries,
+"""Loads company context (context/*.md) and live connector data (Google Calendar,
+live HubSpot deals via the Playbook/Actions engine, Fathom meeting summaries,
 Industry Updates, Gmail urgent emails, Goals from strategy.md) into system prompts
-for Friday's two agents: Daily Update and Analyst/Advisor. See _mock_data_blob()
+for Friday's two agents: Daily Update and Analyst/Advisor. See _operational_data_blob()
 below for the live sources; each is fetched fresh per request (concurrently, via a
 thread pool) and fails safe (returns empty/"unavailable" rather than raising) so one
 connector being down never breaks the prompt for the rest.
 
+The AI never sees mock/demo data — only real, live sources. mock-data/*.json and
+mock_crm_client.py still back the dashboard's own CRM tab (a separate, intentional
+demo surface), but none of that reaches Friday's answers; Actions/Priorities only
+ever come from real, currently-open HubSpot deals (see actions_mapper.py).
+
 Deliberately no chunking, embeddings, or vector store — stuffing it all into one
 prompt every time is simpler and good enough for the MVP. Revisit (tool-calling
 instead of context-stuffing) once the combined prompt genuinely outgrows a single
-context window as more live connectors get added, or once the mock-data files
-(tasks/revenue/pipeline/spend) also get replaced by live sources.
+context window as more live connectors get added.
 
-The system prompt is assembled fresh on every request (file contents are cached, but
-the date/time header and the mock-data date-shift are recomputed) so a long-running
-server always reasons against the real current clock — see config.now().
+The system prompt is assembled fresh on every request (company edits and
+the date/time header are read again) so a long-running server always reasons against
+the real current clock — see config.now().
 """
 
 import concurrent.futures
@@ -22,10 +26,10 @@ import json
 import logging
 import re
 from datetime import date, timedelta
-from functools import lru_cache
+from .company_context import read_section
 
-from . import actions_mapper, calendar_client, crm_metrics, db, gmail_client, industry_store, meeting_store
-from .config import CONTEXT_DIR, MOCK_DATA_DIR, now
+from . import actions_mapper, calendar_client, db, gmail_client, industry_store, meeting_store
+from .config import CONTEXT_DIR, now
 from .timeline import schedule_digest
 
 logger = logging.getLogger(__name__)
@@ -341,70 +345,36 @@ DAILY_BRIEF_PROMPT = (
 )
 
 
-@lru_cache(maxsize=1)
 def _context_md_blob() -> str:
-    """context/*.md — company background. Never changes at runtime, so cache it."""
     sections = [
-        f"## CONTEXT FILE: {f.name}\n\n{f.read_text(encoding='utf-8')}"
+        f"## CONTEXT FILE: {f.name}\n\n{read_section(f.stem)['content']}"
         for f in sorted(CONTEXT_DIR.glob("*.md"))
     ]
     return "\n\n---\n\n".join(sections)
 
 
-# The current RevenueOS demo dataset. Older frozen files in mock-data (revenue,
-# pipeline, spend, tasks, actions, generated_actions) are deliberately NOT given
-# to the agents: they describe the previous demo story and would contradict this
-# data. Actions come from the live playbook instead (see _actions_section).
-_CURRENT_MOCK_FILES = (
-    "opportunities.json",
-    "events.json",
-    "leads.json",
-    "contacts.json",
-    "organizations.json",
-)
-
-
-@lru_cache(maxsize=1)
-def _mock_data_raw() -> tuple[tuple[str, str], ...]:
-    """Raw (filename, text) for each current mock-data file. Cached. These files
-    carry real dates (playbook.py evaluates them against the real clock), so they
-    are passed through as-is, with no date shifting."""
-    return tuple(
-        (name, (MOCK_DATA_DIR / name).read_text(encoding="utf-8"))
-        for name in _CURRENT_MOCK_FILES
-        if (MOCK_DATA_DIR / name).exists()
-    )
-
-
 def _calendar_json_section() -> str:
     return (
-        "## MOCK DATA FILE: calendar.json (JSON, live from Google Calendar)\n\n"
+        "## LIVE DATA: calendar.json (JSON, live from Google Calendar)\n\n"
         + json.dumps(calendar_client.fetch_calendar_document(now()), indent=2)
     )
 
 
-def _mock_data_blob() -> str:
-    """Operational data: static mock files with dates slid onto the real current
-    week, plus live data fetched fresh on every call (calendar, CRM/Pipedrive,
-    meeting summaries, industry updates, urgent emails, goals). Both agents call
-    this via _load_files(mock_data=True), so both get the same live sources;
-    only which company-background *.md files each agent also sees (via
-    md=True/False) differs between them.
+def _operational_data_blob() -> str:
+    """Live operational data only — actions/priorities (real HubSpot deals, via
+    the Playbook engine), calendar, meeting summaries, industry updates, urgent
+    emails, and goals. No mock/demo data reaches the AI: mock-data/*.json and
+    mock_crm_client.py still back the dashboard's own CRM tab (a separate,
+    intentional demo surface), but neither is included here — see this module's
+    docstring.
 
-    The live sections (actions, calendar, CRM, meeting summaries, industry
-    updates, urgent emails, goals) are each their own network/DB round trip
-    and don't depend on each other — fetched concurrently via a thread pool
-    rather than one after another, since sequentially this was the main
-    reason an Ask Friday reply took 15-20+ seconds."""
-    sections = {
-        name: f"## MOCK DATA FILE: {name} (JSON)\n\n{text}"
-        for name, text in _mock_data_raw()
-    }
-
+    Each source is its own network/DB round trip and doesn't depend on the
+    others — fetched concurrently via a thread pool rather than one after
+    another, since sequentially this was the main reason an Ask Friday reply
+    took 15-20+ seconds."""
     live_builders = {
         "actions (live)": _actions_section,
         "calendar.json": _calendar_json_section,
-        "crm": _crm_section,
         "meeting_summaries": _meeting_summaries_section,
         "industry_updates": _industry_updates_section,
         "urgent_emails": _urgent_emails_section,
@@ -414,39 +384,24 @@ def _mock_data_blob() -> str:
         futures = {pool.submit(fn): key for key, fn in live_builders.items()}
         live_results = {futures[f]: f.result() for f in concurrent.futures.as_completed(futures)}
 
-    sections["actions (live)"] = live_results["actions (live)"]
-    sections["calendar.json"] = live_results["calendar.json"]
-    blob = "\n\n---\n\n".join(sections[name] for name in sorted(sections))
-
-    live_data_blob = "\n\n---\n\n".join(
-        live_results[key] for key in ("crm", "meeting_summaries", "industry_updates", "urgent_emails", "goals")
-    )
-    return blob + "\n\n---\n\n" + live_data_blob
+    return "\n\n---\n\n".join(live_results[name] for name in sorted(live_results))
 
 
 # ---------------------------------------------------------------------------
-# LIVE CONNECTOR DATA — real-time sources beyond the frozen mock-data files:
-# Pipedrive CRM, Fathom meeting summaries, stored Industry Updates, Gmail
+# LIVE CONNECTOR DATA — real-time sources: HubSpot (via the Actions/Playbook
+# engine above), Fathom meeting summaries, stored Industry Updates, Gmail
 # urgent emails, and the Goals list from strategy.md. Each fetch is wrapped so
 # one connector being unconfigured/down/erroring never breaks the prompt for
 # the rest — it just surfaces plainly as "not available," matching every
 # connector module's own fail-safe convention (never fabricate, never crash).
+#
+# Deliberately no general CRM-overview section (pipeline totals, forecast,
+# conversion, etc.) here: that aggregate view is built by crm_metrics.py,
+# which is wired to mock_crm_client.py for the dashboard's CRM tab — a
+# demo-only data source that must never reach the AI (see module docstring).
+# Friday's deal-level reasoning instead comes entirely from the real,
+# per-deal HubSpot data already in Actions/Priorities (_actions_section).
 # ---------------------------------------------------------------------------
-
-
-def _crm_section() -> str:
-    """Live CRM data: deals, pipeline by stage, top deals, activities,
-    contacts/organizations, conversion, forecast, and risks — see
-    crm_metrics.build_overview for exactly how each figure is derived.
-    Scoped to "month" (month-to-date) by default, matching the CRM page's own
-    default range, so a plain "how's this month" question has a sensible
-    built-in window without the model having to guess one."""
-    try:
-        overview = crm_metrics.build_overview("month", None, None, "30d", now().date())
-    except Exception as e:  # noqa: BLE001 - a CRM hiccup must not break the whole prompt
-        logger.warning("Could not build CRM overview for the agent prompt: %s", e)
-        return "## LIVE DATA: CRM (JSON)\n\n{\"configured\": false, \"message\": \"CRM data temporarily unavailable.\"}"
-    return "## LIVE DATA: CRM, month-to-date (JSON)\n\n" + json.dumps(overview, indent=2, default=str)
 
 
 def _meeting_summaries_section() -> str:
@@ -502,7 +457,7 @@ def _goals_section() -> str:
     strategy.md file, so this stays scoped operational data (Daily Update's
     design) rather than pulling in full company-background context."""
     try:
-        text = (CONTEXT_DIR / "strategy.md").read_text(encoding="utf-8")
+        text = read_section("strategy")["content"]
     except OSError:
         return "## LIVE DATA: Goals (from Context/strategy.md)\n\n[]"
     match = _GOALS_SECTION_RE.search(text)
@@ -541,26 +496,26 @@ def _schedule_status() -> str:
     return schedule_digest(cal.get("meetings", []), tasks, now())
 
 
-def _load_files(md: bool = True, mock_data: bool = True) -> str:
+def _load_files(md: bool = True, operational_data: bool = True) -> str:
     parts = []
     if md:
         parts.append(_context_md_blob())
-    if mock_data:
-        parts.append(_mock_data_blob())
+    if operational_data:
+        parts.append(_operational_data_blob())
     return "\n\n---\n\n".join(parts)
 
 
 def build_daily_system_prompt() -> str:
-    """Daily Update agent: operational mock-data only, no company background docs —
+    """Daily Update agent: live operational data only, no company background docs —
     keeps its prompt smaller and scoped to schedule/task/pipeline/revenue lookups."""
     header = DAILY_UPDATE_HEADER.format(core_rules=_core_rules(), schedule_status=_schedule_status())
-    return header + "\n\n---\n\n" + _load_files(md=False, mock_data=True)
+    return header + "\n\n---\n\n" + _load_files(md=False, operational_data=True)
 
 
 def build_analyst_system_prompt() -> str:
-    """Analyst/Advisor agent: full context — company docs + all mock data."""
+    """Analyst/Advisor agent: full context — company docs + all live operational data."""
     header = ANALYST_HEADER.format(core_rules=_core_rules(), schedule_status=_schedule_status())
-    return header + "\n\n---\n\n" + _load_files(md=True, mock_data=True)
+    return header + "\n\n---\n\n" + _load_files(md=True, operational_data=True)
 
 
 # Kept as an alias so existing callers (/daily-brief, the prototype CLI/test scripts)
