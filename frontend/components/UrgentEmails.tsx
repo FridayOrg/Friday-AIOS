@@ -223,12 +223,12 @@ export default function UrgentEmails() {
                 {expanded && (
                   <div className="mt-2 text-xs text-slate-600 leading-snug bg-slate-50 rounded-md px-2.5 py-2 space-y-1.5">
                     {item.action.evidence?.filter(e => e.source !== "Email" || !item.action.opportunityId?.startsWith("HS-")).map((e, i) => (
-                      <p key={i}>
+                      <p key={i} className={e.source === "Email" ? "line-clamp-2 break-words" : undefined}>
                         <span className="font-medium text-slate-700">{e.source} signal: </span>
                         {e.signal}
                       </p>
                     ))}
-                    <DealEmailSignal opportunityId={item.action.opportunityId} />
+                    <DealEmailSignal opportunityId={item.action.opportunityId} compact />
                     <p className="pt-1 border-t border-slate-200">
                       <span className="font-medium text-slate-700">Friday recommendation: </span>
                       {item.action.whyNow}

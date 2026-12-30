@@ -27,7 +27,7 @@ const messages: Record<string, string> = {
   restricted: "Sign in as an administrator to view email details.",
 };
 
-export default function DealEmailSignal({ opportunityId }: { opportunityId: string }) {
+export default function DealEmailSignal({ opportunityId, compact = false }: { opportunityId: string; compact?: boolean }) {
   const id = opportunityId?.match(/^HS-(\d+)$/)?.[1];
   const [result, setResult] = useState<{ id: string; data: Signal }>();
   useEffect(() => {
@@ -42,6 +42,15 @@ export default function DealEmailSignal({ opportunityId }: { opportunityId: stri
   if (!id) return null;
   const data = result?.id === id ? result.data : undefined;
   const mail = data?.email;
+  const statusText = data ? messages[data.status] ?? messages.unavailable : "Checking the last 90 days in Gmail…";
+  if (compact) {
+    return (
+      <p className="line-clamp-2 break-words" role="status">
+        <span className="font-medium text-slate-700">Email signal: </span>
+        {mail ? mail.snippet || mail.subject : statusText}
+      </p>
+    );
+  }
   return (
     <div className="my-2 space-y-1 break-words rounded-md border border-slate-200 bg-white p-2.5 text-xs text-slate-600">
       <div className="flex flex-wrap items-center gap-2">
@@ -65,7 +74,7 @@ export default function DealEmailSignal({ opportunityId }: { opportunityId: stri
               Open in Gmail <ExternalLink size={12} />
             </a>}
         </div>
-      </> : <p role="status">{data ? messages[data.status] ?? messages.unavailable : "Checking the last 90 days in Gmail…"}</p>}
+      </> : <p role="status">{statusText}</p>}
     </div>
   );
 }
